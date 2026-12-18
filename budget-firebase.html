@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Budget Control</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0b100d;color:#f2f5f2;padding-bottom:92px}
+header{display:flex;justify-content:space-between;align-items:center;padding:18px 16px 8px;max-width:760px;margin:auto}
+h1{font-size:26px;margin:0}h2{font-size:20px;margin:18px 0 10px}main{max-width:760px;margin:auto;padding:8px 16px}
+.card{background:#162019;border:1px solid #26382a;border-radius:18px;padding:16px;margin:10px 0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.grid .card{margin:0}.big{grid-column:1/-1}
+.label{font-size:15px;color:#b9c8bc}.amount{font-size:26px;font-weight:800;margin-top:6px}
+.green{color:#35d07f}.lightgreen{color:#9fe8b8}.orange{color:#ff9f43}.red{color:#ff5a5a}
+button,input,select,textarea{font:inherit}button{cursor:pointer;border:0;border-radius:14px;padding:14px 16px;font-weight:700;background:#223528;color:#fff;min-height:52px}
+.btn-green{background:#15965c}.btn-orange{background:#d97706}.btn-red{background:#b42318}.btn-light{background:#2c4a35}
+.row{display:flex;gap:10px;align-items:center}.row>*{flex:1}.actions{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}.actions button{flex:1}
+.chip{display:inline-block;padding:6px 12px;border-radius:999px;background:#223528;color:#cfe0d2;font-size:14px;font-weight:700}
+.chip.balance{color:#9fe8b8;background:#1d3a28}.chip.pay{color:#ffb3b3;background:#3a1d1d}.chip.partial{color:#ffc38a;background:#3a2a1d}
+input,select,textarea{width:100%;padding:15px;border-radius:14px;border:1px solid #334a39;background:#101711;color:#fff;margin:6px 0 14px}
+label{font-weight:700}.monthbar{display:flex;align-items:center;gap:10px}.monthbar button{width:54px;flex:none}.monthbar div{flex:1;text-align:center;font-size:20px;font-weight:800}
+nav{position:fixed;left:0;right:0;bottom:0;background:#101711;border-top:1px solid #26382a;display:flex;z-index:5}
+nav button{flex:1;background:none;border-radius:0;padding:10px 2px;font-size:13px;color:#b9c8bc}nav button.on{color:#35d07f}
+.tx{display:flex;justify-content:space-between;gap:10px;align-items:center}.tx .amt{font-weight:800;white-space:nowrap}
+.small{font-size:14px;color:#b9c8bc;margin-top:4px}.redbox{background:#3a1515;border:1px solid #7a2222}
+.toggle{position:relative;width:64px;height:36px;flex:none;border-radius:999px;background:#3a4a3e;padding:0;min-height:36px}
+.toggle:after{content:"";position:absolute;top:4px;left:4px;width:28px;height:28px;border-radius:50%;background:#fff;transition:.2s}
+.toggle.on{background:#15965c}.toggle.on:after{left:32px}
+.filters{display:flex;gap:8px;overflow-x:auto;padding:8px 0}.filters button{flex:none;padding:10px 14px;min-height:44px}.filters button.on{background:#15965c}
+.login{max-width:440px;margin:8vh auto;padding:16px}.err{color:#ff8a8a;min-height:24px;font-weight:700}
+.clickable{cursor:pointer}.back{margin-bottom:8px}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut, setPersistence, browserLocalPersistence } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import { getFirestore, collection, doc, onSnapshot, addDoc, setDoc, updateDoc, deleteDoc, getDoc, writeBatch } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyBROLuMiMF13UDK09XcwrTd879eriJGUMw",
+  authDomain: "budget-fb381.firebaseapp.com",
+  projectId: "budget-fb381",
+  storageBucket: "budget-fb381.firebasestorage.app",
+  messagingSenderId: "1091695441683",
+  appId: "1:1091695441683:web:2ac878f55f37d0815b4ce6"
+};
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const persistenceReady = setPersistence(auth, browserLocalPersistence).catch(()=>{});
+const db = getFirestore(app);
+
+let user=null, authReady=false, categories=[], persons=[], txs=[], unsubs=[];
+let view="dashboard", month=monthOf(today()), selectedPerson=null;
+let txType="all", txCat="all", formType="income", autoBusy=false;
+
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function today(){const d=new Date();return d.toISOString().slice(0,10)}
+function monthOf(d){return String(d).slice(0,7)}
+function monthLabel(m){return new Date(m+"-01T00:00:00").toLocaleDateString("en-GB",{month:"long",year:"numeric"})}
+function shiftMonth(m,n){const d=new Date(m+"-01T00:00:00");d.setMonth(d.getMonth()+n);return d.toISOString().slice(0,7)}
+function monthEnd(m){return m+"-31"}
+function money(n){return "AED "+Number(n||0).toLocaleString("en-US",{maximumFractionDigits:2})}
+function num(v){const n=parseFloat(v);return isNaN(n)?0:n}
+function base(){return `users/${user.uid}/apps/budget`}
+function col(name){return collection(db,base(),name)}
+function ref(name,id){return doc(db,base(),name,id)}
+function cats(type){return categories.filter(c=>c.type===type)}
+function catName(id){const c=categories.find(x=>x.id===id);return c?c.name:""}
+
+function personTotals(p,asOf){
+  const end=asOf?monthEnd(asOf):"9999-12-31";
+  const entries=txs.filter(t=>t.personId===p.id&&t.kind==="entry"&&t.date<=end);
+  const pays=txs.filter(t=>t.personId===p.id&&t.kind!=="entry"&&t.date<=end);
+  const total=entries.reduce((s,t)=>s+num(t.amount),0);
+  const received=pays.reduce((s,t)=>s+num(t.amount),0);
+  return {total,received,balance:total-received,entries,pays};
+}
+function statusOf(p,t){
+  if(t.balance<0)return{txt:"Extra",cls:"pay"};
+  if(t.balance===0&&t.total>0)return{txt:"Full Paid",cls:"balance"};
+  if(t.received>0)return{txt:p.type==="income"?"Partially received":"Partially paid",cls:"partial"};
+  return{txt:p.type==="income"?"Balance to receive":"Balance to pay",cls:p.type==="income"?"balance":"pay"};
+}
+function dashboardTotals(){
+  const inMonth=txs.filter(t=>t.kind==="entry"&&monthOf(t.date)===month);
+  const totalIncome=inMonth.filter(t=>t.type==="income").reduce((s,t)=>s+num(t.amount),0);
+  const totalExpense=inMonth.filter(t=>t.type==="expense").reduce((s,t)=>s+num(t.amount),0);
+  let cash=0,toReceive=0,toPay=0,extra=0;
+  persons.forEach(p=>{
+    if(monthOf(p.startDate)>month)return;
+    const t=personTotals(p,month);
+    cash+=p.type==="income"?t.received:-t.received;
+    if(t.balance>0){if(p.type==="income")toReceive+=t.balance;else toPay+=t.balance}
+    if(t.balance<0){extra+=Math.abs(t.balance);if(p.type==="income")toPay+=Math.abs(t.balance);else toReceive+=Math.abs(t.balance)}
+  });
+  txs.filter(t=>t.kind==="entry"&&!t.personId&&monthOf(t.date)<=month).forEach(t=>{
+    if(t.type==="income")toReceive+=num(t.amount);else toPay+=num(t.amount);
+  });
+  return{cash,totalIncome,totalExpense,toReceive,toPay,extra};
+}
+
+function nav(){
+  const items=[["dashboard","Dashboard"],["customers","Customers"],["transactions","Transactions"],["full","Full Paid"],["categories","Categories"]];
+  return `<nav>${items.map(([v,l])=>`<button data-nav="${v}" class="${view===v?"on":""}">${l}</button>`).join("")}</nav>`;
+}
+function shell(title,body){
+  $("#app").innerHTML=`<header><h1>${esc(title)}</h1><button data-act="signout">Sign Out</button></header><main>${body}</main>${nav()}`;
+  bindCommon();
+}
+function bindCommon(){
+  document.querySelectorAll("[data-nav]").forEach(b=>b.onclick=()=>{view=b.dataset.nav;selectedPerson=null;render()});
+  const so=document.querySelector('[data-act="signout"]');if(so)so.onclick=()=>signOut(auth);
+}
+function monthBar(){
+  return `<div class="monthbar"><button data-act="prev">‹</button><div>${monthLabel(month)}</div><button data-act="next">›</button></div>`;
+}
+function bindMonth(){
+  const p=document.querySelector('[data-act="prev"]'),n=document.querySelector('[data-act="next"]');
+  if(p)p.onclick=()=>{month=shiftMonth(month,-1);render()};
+  if(n)n.onclick=()=>{month=shiftMonth(month,1);ensureMonthlyAuto();render()};
+}
+
+function render(){
+  if(!authReady)return;
+  if(!user)return renderLogin();
+  if(view==="dashboard")return renderDashboard();
+  if(view==="customers")return renderCustomers();
+  if(view==="transactions")return renderTransactions();
+  if(view==="full")return renderFull();
+  if(view==="categories")return renderCategories();
+  if(view==="profile")return renderProfile();
+  if(view==="entry")return renderEntryForm();
+  if(view==="partial")return renderPartialForm();
+  if(view==="addCustomer")return renderCustomerForm();
+  if(view==="editCustomer")return renderCustomerForm(true);
+  if(view==="addCategory")return renderCategoryForm();
+  if(view==="editTx")return renderTxForm();
+  if(view==="profilePartial")return renderProfilePartial();
+}
+
+function renderLogin(err=""){
+  $("#app").innerHTML=`<div class="login"><h1>Budget Control</h1><div class="card">
+  <form id="loginForm"><label>Email</label><input id="email" type="email" required autocomplete="username">
+  <label>Password</label><input id="password" type="password" required autocomplete="current-password">
+  <div class="err">${esc(err)}</div><button class="btn-green" style="width:100%">Login</button></form></div></div>`;
+  $("#loginForm").onsubmit=async e=>{e.preventDefault();
+    try{await persistenceReady;await setPersistence(auth,browserLocalPersistence);await signInWithEmailAndPassword(auth,$("#email").value.trim(),$("#password").value)}
+    catch(_){renderLogin("Login failed. Check Email and Password.")}
+  };
+}
+
+function renderDashboard(){
+  const d=dashboardTotals();
+  shell("Budget Control",`
+  ${monthBar()}
+  <div class="grid" style="margin-top:12px">
+    <div class="card big"><div class="label">Cash in hand</div><div class="amount green">${money(d.cash)}</div></div>
+    <div class="card"><div class="label">Total Income</div><div class="amount green">${money(d.totalIncome)}</div></div>
+    <div class="card"><div class="label">Total Expense</div><div class="amount red">${money(d.totalExpense)}</div></div>
+    <div class="card"><div class="label">To receive</div><div class="amount lightgreen">${money(d.toReceive)}</div></div>
+    <div class="card"><div class="label">To pay</div><div class="amount red">${money(d.toPay)}</div></div>
+  </div>
+  ${d.extra>0?`<div class="card redbox"><div class="label">Extra</div><div class="amount red">${money(d.extra)}</div></div>`:""}
+  <div class="actions">
+    <button class="btn-green" data-act="income">+ Income</button>
+    <button class="btn-red" data-act="expense">+ Expense</button>
+    <button class="btn-orange" data-act="partial">+ Add</button>
+  </div>`);
+  bindMonth();
+  document.querySelector('[data-act="income"]').onclick=()=>{formType="income";view="entry";render()};
+  document.querySelector('[data-act="expense"]').onclick=()=>{formType="expense";view="entry";render()};
+  document.querySelector('[data-act="partial"]').onclick=()=>{view="partial";render()};
+}
+
+function customerCard(p){
+  const t=personTotals(p),st=statusOf(p,t);
+  const on=p.monthlyAuto&&p.autoActive;
+  return `<div class="card clickable" data-person="${p.id}">
+    <div class="row"><div style="flex:2"><strong style="font-size:20px">${esc(p.name)}</strong> <span class="chip">${esc(p.categoryName||catName(p.categoryId))}</span></div>
+    <span class="chip ${st.cls}">${st.txt}</span></div>
+    <div class="row" style="margin-top:14px;background:#101711;border-radius:14px;padding:12px">
+      <div>Monthly Auto ${money(p.monthlyAmount||0)}</div>
+      <button class="toggle ${on?"on":""}" data-toggle="${p.id}" aria-label="Monthly Auto"></button>
+    </div></div>`;
+}
+function bindCards(){
+  document.querySelectorAll("[data-person]").forEach(c=>c.onclick=e=>{
+    if(e.target.closest("[data-toggle]"))return;
+    selectedPerson=c.dataset.person;view="profile";render();
+  });
+  document.querySelectorAll("[data-toggle]").forEach(b=>b.onclick=async e=>{
+    e.stopPropagation();await toggleAuto(b.dataset.toggle);render();
+  });
+}
+async function toggleAuto(id){
+  const p=persons.find(x=>x.id===id);if(!p)return;
+  const on=!(p.monthlyAuto&&p.autoActive);
+  const cur=monthOf(today());
+  const patch=on?{monthlyAuto:true,autoActive:true,monthlyAmount:p.monthlyAmount||personTotals(p).total,lastAutoMonth:(p.lastAutoMonth&&p.lastAutoMonth>=shiftMonth(cur,-1))?p.lastAutoMonth:shiftMonth(cur,-1)}
+                 :{autoActive:false,lastAutoMonth:cur};
+  await updateDoc(ref("persons",id),patch);
+  Object.assign(p,patch);
+  if(on)await ensureMonthlyAuto();
+}
+function renderCustomers(){
+  const list=persons.filter(p=>{const t=personTotals(p);return !(t.balance===0&&t.total>0)});
+  shell("Customers",`<div class="actions"><button class="btn-green" data-act="add">+ Add Customer</button></div>
+  ${list.map(customerCard).join("")||`<div class="card">No customers</div>`}`);
+  document.querySelector('[data-act="add"]').onclick=()=>{view="addCustomer";render()};
+  bindCards();
+}
+function renderFull(){
+  const list=persons.filter(p=>{const t=personTotals(p);return t.balance===0&&t.total>0});
+  shell("Full Paid",list.map(p=>`${customerCard(p)}
+    <div class="actions"><button data-edit="${p.id}">Edit</button><button class="btn-orange" data-reverse="${p.id}">Reverse</button></div>`).join("")||`<div class="card">No Full Paid</div>`);
+  bindCards();
+  document.querySelectorAll("[data-edit]").forEach(b=>b.onclick=()=>{selectedPerson=b.dataset.edit;view="editCustomer";render()});
+  document.querySelectorAll("[data-reverse]").forEach(b=>b.onclick=async()=>{await reverseFull(b.dataset.reverse);render()});
+}
+
+function txClass(t){
+  if(t.kind!=="entry")return t.type==="income"?"green":"red";
+  if(t.type==="expense")return"red";
+  if(t.personId){const p=persons.find(x=>x.id===t.personId);if(p){const tt=personTotals(p);if(tt.received>0&&tt.balance>0)return"orange"}}
+  return"lightgreen";
+}
+function txLabel(t){
+  if(t.kind==="payment")return t.type==="income"?"Received":"Paid";
+  if(t.kind==="extraReturned")return"Extra Returned";
+  if(t.kind==="reverse")return"Reverse";
+  return t.type==="income"?"To receive":"To pay";
+}
+let editingTx=null;
+function renderTransactions(){
+  const catNames=[...new Set(txs.map(t=>t.categoryName).filter(Boolean))];
+  let list=[...txs].sort((a,b)=>b.date.localeCompare(a.date)||(b.createdAt||0)-(a.createdAt||0));
+  if(txType!=="all")list=list.filter(t=>t.type===txType);
+  if(txCat!=="all")list=list.filter(t=>t.categoryName===txCat);
+  shell("Transactions",`
+  <div class="filters">${[["all","All"],["income","Income"],["expense","Expense"]].map(([v,l])=>`<button data-tt="${v}" class="${txType===v?"on":""}">${l}</button>`).join("")}</div>
+  <div class="filters"><button data-tc="all" class="${txCat==="all"?"on":""}">All Categories</button>${catNames.map(c=>`<button data-tc="${esc(c)}" class="${txCat===c?"on":""}">${esc(c)}</button>`).join("")}</div>
+  ${list.map(t=>`<div class="card tx"><div><strong>${esc(t.name)}</strong><div class="small">${esc(t.categoryName||"")} · ${esc(t.date)} · ${txLabel(t)}</div></div>
+    <div class="amt ${txClass(t)}">${money(Math.abs(num(t.amount)))}</div>
+    <button data-edit-tx="${t.id}">Edit</button></div>`).join("")||`<div class="card">No transactions</div>`}`);
+  document.querySelectorAll("[data-tt]").forEach(b=>b.onclick=()=>{txType=b.dataset.tt;render()});
+  document.querySelectorAll("[data-tc]").forEach(b=>b.onclick=()=>{txCat=b.dataset.tc;render()});
+  document.querySelectorAll("[data-edit-tx]").forEach(b=>b.onclick=()=>{editingTx=b.dataset.editTx;view="editTx";render()});
+}
+
+function renderCategories(){
+  const sec=(type,title)=>`<h2>${title}</h2>${cats(type).map(c=>`<div class="card tx"><strong>${esc(c.name)}</strong><button class="btn-red" data-del-cat="${c.id}">Delete</button></div>`).join("")}
+  <div class="actions"><button class="btn-green" data-add-cat="${type}">+ Add Category</button></div>`;
+  shell("Categories",sec("income","Income")+sec("expense","Expense"));
+  document.querySelectorAll("[data-add-cat]").forEach(b=>b.onclick=()=>{formType=b.dataset.addCat;view="addCategory";render()});
+  document.querySelectorAll("[data-del-cat]").forEach(b=>b.onclick=async()=>{await deleteDoc(ref("categories",b.dataset.delCat))});
+}
+
+function backBtn(to){return `<button class="back" data-back="${to}">‹ Back</button>`}
+function bindBack(){document.querySelectorAll("[data-back]").forEach(b=>b.onclick=()=>{view=b.dataset.back;render()})}
+function catOptions(type,sel){return cats(type).map(c=>`<option value="${c.id}" ${c.id===sel?"selected":""}>${esc(c.name)}</option>`).join("")}
+function defaultDate(){return month===monthOf(today())?today():month+"-01"}
+
+function renderEntryForm(){
+  shell(formType==="income"?"Add Income":"Add Expense",`${backBtn("dashboard")}
+  <form id="f"><label>Entry Name</label><input id="name" required>
+  <label>Amount (AED)</label><input id="amount" type="number" step="any" min="0" required>
+  <label>Category</label><select id="category">${catOptions(formType)}</select>
+  <label>Date</label><input id="date" type="date" value="${defaultDate()}" required>
+  <label>Note</label><input id="note">
+  <button class="btn-green" style="width:100%">Save</button></form>`);
+  bindBack();
+  $("#f").onsubmit=async e=>{e.preventDefault();
+    await addDoc(col("transactions"),{name:$("#name").value.trim(),amount:num($("#amount").value),type:formType,
+      categoryId:$("#category").value,categoryName:catName($("#category").value),date:$("#date").value,
+      note:$("#note").value.trim(),personId:null,kind:"entry",createdAt:Date.now()});
+    view="dashboard";render();
+  };
+}
+
+async function createPerson({name,type,amount,received,categoryId,date,monthlyAuto}){
+  const pRef=await addDoc(col("persons"),{name,type,categoryId,categoryName:catName(categoryId),startDate:date,
+    monthlyAuto:!!monthlyAuto,autoActive:!!monthlyAuto,monthlyAmount:amount,lastAutoMonth:monthOf(date),
+    lastFullAmount:(received>=amount&&amount>0)?amount:0,createdAt:Date.now()});
+  await addDoc(col("transactions"),{name,amount,type,categoryId,categoryName:catName(categoryId),date,note:"",
+    personId:pRef.id,kind:"entry",createdAt:Date.now()});
+  if(received>0)await addDoc(col("transactions"),{name,amount:received,type,categoryId,categoryName:catName(categoryId),
+    date,note:"",personId:pRef.id,kind:"payment",createdAt:Date.now()+1});
+  return pRef.id;
+}
+
+function renderCustomerForm(edit=false){
+  const p=edit?persons.find(x=>x.id===selectedPerson):null;
+  const t=p?personTotals(p):{total:0,received:0};
+  shell(edit?"Edit Customer":"Add Customer",`${backBtn(edit?"profile":"customers")}
+  <form id="f"><label>Name</label><input id="name" required value="${esc(p?p.name:"")}">
+  <label>Type</label><select id="type"><option value="income" ${p&&p.type==="income"?"selected":""}>Income</option><option value="expense" ${p&&p.type==="expense"?"selected":""}>Expense</option></select>
+  <label>Amount (AED)</label><input id="amount" type="number" step="any" min="0" required value="${p?t.total:""}">
+  ${edit?"":`<label>Received / Paid (AED)</label><input id="received" type="number" step="any" min="0" value="0">`}
+  <label>Category</label><select id="category"></select>
+  <label>Date</label><input id="date" type="date" required value="${p?p.startDate:defaultDate()}">
+  <div class="row" style="margin:8px 0 16px"><div><strong>Monthly Auto</strong></div>
+  <button type="button" id="autoToggle" class="toggle ${p&&p.monthlyAuto&&p.autoActive?"on":""}"></button></div>
+  <button class="btn-green" style="width:100%">Save</button>
+  ${edit?`<div class="actions"><button type="button" class="btn-red" id="del">Delete</button></div>`:""}
+  </form>`);
+  bindBack();
+  const fillCats=()=>{$("#category").innerHTML=catOptions($("#type").value,p?p.categoryId:null)};
+  fillCats();$("#type").onchange=fillCats;
+  let auto=!!(p&&p.monthlyAuto&&p.autoActive);
+  $("#autoToggle").onclick=()=>{auto=!auto;$("#autoToggle").classList.toggle("on",auto)};
+  if(edit)$("#del").onclick=async()=>{await deletePerson(p.id);view="customers";render()};
+  $("#f").onsubmit=async e=>{e.preventDefault();
+    const name=$("#name").value.trim(),type=$("#type").value,amount=num($("#amount").value),
+      categoryId=$("#category").value,date=$("#date").value;
+    if(!edit){
+      selectedPerson=await createPerson({name,type,amount,received:num($("#received").value),categoryId,date,monthlyAuto:auto});
+      view="profile";
+    }else{
+      const delta=amount-t.total;
+      await updateDoc(ref("persons",p.id),{name,type,categoryId,categoryName:catName(categoryId),startDate:date,
+        monthlyAuto:auto,autoActive:auto,monthlyAmount:amount});
+      const first=t.entries.sort((a,b)=>a.date.localeCompare(b.date))[0];
+      if(first&&delta!==0)await updateDoc(ref("transactions",first.id),{amount:Math.max(0,num(first.amount)+delta),name,type,categoryId,categoryName:catName(categoryId)});
+      view="profile";
+    }
+    render();
+  };
+}
+async function deletePerson(id){
+  const batch=writeBatch(db);
+  txs.filter(t=>t.personId===id).forEach(t=>batch.delete(ref("transactions",t.id)));
+  batch.delete(ref("persons",id));
+  await batch.commit();
+}
+
+function renderPartialForm(){
+  shell("Partial Payment",`${backBtn("dashboard")}
+  <form id="f"><label>Name</label><input id="name" required>
+  <label>Type</label><select id="type"><option value="income">Income</option><option value="expense">Expense</option></select>
+  <label>Total Amount (AED)</label><input id="amount" type="number" step="any" min="0" required>
+  <label>Received / Paid Now (AED)</label><input id="received" type="number" step="any" min="0" required>
+  <label>Category</label><select id="category"></select>
+  <label>Date</label><input id="date" type="date" required value="${defaultDate()}">
+  <button class="btn-orange" style="width:100%">Save</button></form>`);
+  bindBack();
+  const fillCats=()=>{$("#category").innerHTML=catOptions($("#type").value)};
+  fillCats();$("#type").onchange=fillCats;
+  $("#f").onsubmit=async e=>{e.preventDefault();
+    const name=$("#name").value.trim(),type=$("#type").value,amount=num($("#amount").value),
+      received=num($("#received").value),categoryId=$("#category").value,date=$("#date").value;
+    const existing=persons.find(p=>p.name.toLowerCase()===name.toLowerCase()&&p.type===type);
+    if(existing){
+      await addDoc(col("transactions"),{name,amount:received,type,categoryId:existing.categoryId,
+        categoryName:existing.categoryName,date,note:"",personId:existing.id,kind:"payment",createdAt:Date.now()});
+      selectedPerson=existing.id;
+    }else{
+      const plain=txs.find(t=>t.kind==="entry"&&!t.personId&&t.name.toLowerCase()===name.toLowerCase()&&t.type===type&&num(t.amount)===amount);
+      if(plain){
+        const pRef=await addDoc(col("persons"),{name,type,categoryId,categoryName:catName(categoryId),startDate:plain.date,
+          monthlyAuto:false,autoActive:false,monthlyAmount:amount,lastAutoMonth:monthOf(plain.date),lastFullAmount:0,createdAt:Date.now()});
+        await updateDoc(ref("transactions",plain.id),{personId:pRef.id});
+        await addDoc(col("transactions"),{name,amount:received,type,categoryId,categoryName:catName(categoryId),
+          date,note:"",personId:pRef.id,kind:"payment",createdAt:Date.now()});
+        selectedPerson=pRef.id;
+      }else{
+        selectedPerson=await createPerson({name,type,amount,received,categoryId,date,monthlyAuto:false});
+      }
+    }
+    view="profile";render();
+  };
+}
+
+function renderProfile(){
+  const p=persons.find(x=>x.id===selectedPerson);
+  if(!p){view="customers";return render()}
+  const t=personTotals(p),st=statusOf(p,t);
+  const list=txs.filter(x=>x.personId===p.id).sort((a,b)=>b.date.localeCompare(a.date)||(b.createdAt||0)-(a.createdAt||0));
+  shell(p.name,`${backBtn("customers")}
+  <div class="card"><span class="chip">${esc(p.categoryName||"")}</span> <span class="chip ${st.cls}">${st.txt}</span>
+  <div class="grid" style="margin-top:14px">
+    <div><div class="label">Total</div><div class="amount">${money(t.total)}</div></div>
+    <div><div class="label">${p.type==="income"?"Received":"Paid"}</div><div class="amount green">${money(t.received)}</div></div>
+    <div><div class="label">Balance</div><div class="amount ${t.balance<0?"red":t.received>0&&t.balance>0?"orange":p.type==="income"?"lightgreen":"red"}">${money(Math.abs(t.balance))}</div></div>
+  </div>
+  <div class="row" style="margin-top:14px;background:#101711;border-radius:14px;padding:12px">
+    <div>Monthly Auto ${money(p.monthlyAmount||0)}</div>
+    <button class="toggle ${p.monthlyAuto&&p.autoActive?"on":""}" data-toggle="${p.id}"></button></div></div>
+  <div class="actions">
+    ${t.balance>0?`<button class="btn-orange" data-act="partial">+ Partial Payment</button>
+    <button class="btn-green" data-act="full">Full Payment ✓</button>`:""}
+    ${t.balance<0?`<button class="btn-red" data-act="extra">Extra Returned ✓</button>`:""}
+    ${t.balance===0&&t.total>0?`<button class="btn-orange" data-act="reverse">Reverse</button>`:""}
+    <button data-act="edit">Edit</button>
+  </div>
+  <h2>Entries</h2>
+  ${list.map(x=>`<div class="card tx"><div><strong>${esc(x.name)}</strong><div class="small">${esc(x.date)} · ${txLabel(x)}</div></div>
+    <div class="amt ${txClass(x)}">${money(Math.abs(num(x.amount)))}</div>
+    <button data-edit-tx="${x.id}">Edit</button></div>`).join("")}`);
+  bindBack();bindCards();
+  const q=s=>document.querySelector(s);
+  if(q('[data-act="partial"]'))q('[data-act="partial"]').onclick=()=>{view="profilePartial";render()};
+  if(q('[data-act="full"]'))q('[data-act="full"]').onclick=async()=>{await fullPayment(p);view="full";render()};
+  if(q('[data-act="extra"]'))q('[data-act="extra"]').onclick=async()=>{await extraReturned(p);view="full";render()};
+  if(q('[data-act="reverse"]'))q('[data-act="reverse"]').onclick=async()=>{await reverseFull(p.id);render()};
+  q('[data-act="edit"]').onclick=()=>{view="editCustomer";render()};
+  document.querySelectorAll("[data-edit-tx]").forEach(b=>b.onclick=()=>{editingTx=b.dataset.editTx;view="editTx";render()});
+}
+function renderProfilePartial(){
+  const p=persons.find(x=>x.id===selectedPerson);if(!p){view="customers";return render()}
+  const t=personTotals(p);
+  shell("Partial Payment",`${backBtn("profile")}
+  <div class="card"><strong>${esc(p.name)}</strong><div class="amount orange">${money(t.balance)}</div></div>
+  <form id="f"><label>Amount (AED)</label><input id="amount" type="number" step="any" min="0" required>
+  <label>Date</label><input id="date" type="date" required value="${today()}">
+  <button class="btn-orange" style="width:100%">Save</button></form>`);
+  bindBack();
+  $("#f").onsubmit=async e=>{e.preventDefault();
+    await addDoc(col("transactions"),{name:p.name,amount:num($("#amount").value),type:p.type,categoryId:p.categoryId,
+      categoryName:p.categoryName,date:$("#date").value,note:"",personId:p.id,kind:"payment",createdAt:Date.now()});
+    view="profile";render();
+  };
+}
+async function fullPayment(p){
+  const t=personTotals(p);if(t.balance<=0)return;
+  await addDoc(col("transactions"),{name:p.name,amount:t.balance,type:p.type,categoryId:p.categoryId,
+    categoryName:p.categoryName,date:today(),note:"",personId:p.id,kind:"payment",createdAt:Date.now()});
+  await updateDoc(ref("persons",p.id),{lastFullAmount:t.balance});
+}
+async function extraReturned(p){
+  const t=personTotals(p);if(t.balance>=0)return;
+  await addDoc(col("transactions"),{name:p.name,amount:t.balance,type:p.type,categoryId:p.categoryId,
+    categoryName:p.categoryName,date:today(),note:"",personId:p.id,kind:"extraReturned",createdAt:Date.now()});
+}
+async function reverseFull(id){
+  const p=persons.find(x=>x.id===id);if(!p)return;
+  const amt=num(p.lastFullAmount)||personTotals(p).received;
+  if(amt<=0)return;
+  await addDoc(col("transactions"),{name:p.name,amount:-amt,type:p.type,categoryId:p.categoryId,
+    categoryName:p.categoryName,date:today(),note:"",personId:p.id,kind:"reverse",createdAt:Date.now()});
+  await updateDoc(ref("persons",id),{lastFullAmount:0});
+}
+
+function renderCategoryForm(){
+  shell("Add Category",`${backBtn("categories")}
+  <form id="f"><label>Category Name</label><input id="name" required>
+  <button class="btn-green" style="width:100%">Save</button></form>`);
+  bindBack();
+  $("#f").onsubmit=async e=>{e.preventDefault();
+    await addDoc(col("categories"),{name:$("#name").value.trim(),type:formType,createdAt:Date.now()});
+    view="categories";render();
+  };
+}
+function renderTxForm(){
+  const t=txs.find(x=>x.id===editingTx);if(!t){view="transactions";return render()}
+  shell("Edit Transaction",`${backBtn("transactions")}
+  <form id="f"><label>Entry Name</label><input id="name" required value="${esc(t.name)}">
+  <label>Amount (AED)</label><input id="amount" type="number" step="any" min="0" required value="${Math.abs(num(t.amount))}">
+  <label>Category</label><select id="category"></select>
+  <label>Date</label><input id="date" type="date" required value="${esc(t.date)}">
+  <label>Note</label><input id="note" value="${esc(t.note||"")}">
+  <button class="btn-green" style="width:100%">Save</button>
+  <div class="actions"><button type="button" class="btn-red" id="del">Delete</button></div></form>`);
+  bindBack();
+  $("#category").innerHTML=catOptions(t.type,t.categoryId);
+  $("#del").onclick=async()=>{await deleteDoc(ref("transactions",t.id));view="transactions";render()};
+  $("#f").onsubmit=async e=>{e.preventDefault();
+    const sign=num(t.amount)<0?-1:1;
+    await updateDoc(ref("transactions",t.id),{name:$("#name").value.trim(),amount:sign*num($("#amount").value),
+      categoryId:$("#category").value,categoryName:catName($("#category").value),date:$("#date").value,note:$("#note").value.trim()});
+    view="transactions";render();
+  };
+}
+
+async function ensureMonthlyAuto(){
+  if(autoBusy||!user)return;autoBusy=true;
+  try{
+    const upto=month>monthOf(today())?month:monthOf(today());
+    for(const p of persons){
+      if(!p.monthlyAuto||!p.autoActive)continue;
+      let m=shiftMonth(p.lastAutoMonth||monthOf(p.startDate),1);
+      let changed=false;
+      while(m<=upto){
+        const id=`auto_${p.id}_${m}`;
+        if(!txs.some(t=>t.id===id)){
+          await setDoc(ref("transactions",id),{name:p.name,amount:num(p.monthlyAmount),type:p.type,
+            categoryId:p.categoryId,categoryName:p.categoryName,date:m+"-01",note:"Monthly Auto",
+            personId:p.id,kind:"entry",createdAt:Date.now()});
+        }
+        p.lastAutoMonth=m;changed=true;m=shiftMonth(m,1);
+      }
+      if(changed)await updateDoc(ref("persons",p.id),{lastAutoMonth:p.lastAutoMonth});
+    }
+  }finally{autoBusy=false}
+}
+
+async function seed(){
+  const sRef=ref("settings","main");
+  const snap=await getDoc(sRef);
+  if(snap.exists())return;
+  const batch=writeBatch(db);
+  batch.set(ref("categories","seed-internet-collection"),{name:"Internet Collection",type:"income",createdAt:Date.now()});
+  batch.set(ref("categories","seed-room-expense"),{name:"Room Expense",type:"expense",createdAt:Date.now()});
+  batch.set(sRef,{seeded:true});
+  await batch.commit();
+}
+function start(){
+  unsubs.forEach(u=>u());unsubs=[];
+  seed().catch(()=>{});
+  const watch=(name,set)=>unsubs.push(onSnapshot(col(name),snap=>{
+    set(snap.docs.map(d=>({id:d.id,...d.data()})));render();ensureMonthlyAuto();
+  },()=>{}));
+  watch("categories",v=>categories=v);
+  watch("persons",v=>persons=v);
+  watch("transactions",v=>txs=v);
+}
+onAuthStateChanged(auth,u=>{
+  authReady=true;
+  user=u;
+  if(u){view="dashboard";start()}else{unsubs.forEach(x=>x());unsubs=[];renderLogin()}
+});
+</script>
+</body>
+</html>
