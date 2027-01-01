@@ -171,10 +171,16 @@ function subscribe(){unsubs.forEach(u=>u());unsubs=[];autoLoaded={persons:false,
  // entry was skipped as "already exists" (shown ON, no entry).
  unsubs.push(FB.onSnapshot(col('persons'),s=>{persons=s.docs.map(d=>({...d.data(),id:d.id}));autoLoaded.persons=true;render();ensureMonthlyAuto();},onErr));
  unsubs.push(FB.onSnapshot(col('settings'),s=>{autoDone=new Set(s.docs.map(d=>d.id));autoLoaded.settings=true;cleanupDeletedAuto();ensureMonthlyAuto();},e=>{console.warn('Budget settings load failed, Monthly Auto continues without deleted markers',e&&e.code);autoLoaded.settings=true;ensureMonthlyAuto();}));
- unsubs.push(FB.onSnapshot(col('transactions'),s=>{const seen=new Set();txs=s.docs.map(d=>({...d.data(),id:d.id}))
+ unsubs.push(FB.onSnapshot(col('transactions'),s=>{const seen=new Set(),seenNmi=new Set();
+  txs=s.docs.map(d=>({...d.data(),id:d.id}))
+  // Prefer the deterministic Next Month Income doc if a fallback
+  // write ever produced a second copy for the same source expense.
+  .sort((a,b)=>(b.id===nmiDocId(b.nextMonthIncomeFrom||'')?1:0)-(a.id===nmiDocId(a.nextMonthIncomeFrom||'')?1:0))
   .filter(t=>!(t.autoKey&&monthOf(t.date)>curMonth()))
-  .filter(t=>{if(!t.autoKey)return true;if(seen.has(t.autoKey))return false;seen.add(t.autoKey);return true;})
-  .sort((a,b)=>String(b.date).localeCompare(String(a.date))||((b.ts||0)-(a.ts||0)));autoLoaded.txs=true;render();cleanupDeletedAuto();ensureMonthlyAuto();},onErr));
+  .filter(t=>{if(t.autoKey){if(seen.has(t.autoKey))return false;seen.add(t.autoKey);}
+   if(t.nextMonthIncomeFrom){if(seenNmi.has(t.nextMonthIncomeFrom))return false;seenNmi.add(t.nextMonthIncomeFrom);}
+   return true;})
+  .sort((a,b)=>String(b.date).localeCompare(String(a.date))||((b.ts||0)-(a.ts||0)));autoLoaded.txs=true;render();cleanupDeletedAuto();ensureMonthlyAuto();ensureNextMonthIncome();},onErr));
  render();}
 async function seedCats(){if(seeded||cats.length)return;seeded=true;
  try{await FB.addDoc(col('categories'),{name:'Internet Collection',type:'income'});
@@ -220,7 +226,9 @@ function enteredInMonth(p,m){const prev=personCalc(p,addMonths(m,-1));
 // month, only the still-unsettled remainder carried into later
 // months, nothing once completed. Overpaid plain extra counts only
 // in the month it arose, on the opposite side.
-const plainNet=t=>+t.amount-(+t.paidNow||0);
+const plainCollected=t=>txs.filter(x=>x.kind==='payment'&&!x.personId&&x.plainEntryId===t.id)
+ .reduce((sum,x)=>sum+ +x.amount,0);
+const plainNet=t=>+t.amount-(+t.paidNow||0)-plainCollected(t);
 function plainEnteredInMonth(t,m){if(monthOf(t.date)===m)return Math.max(+t.amount,+t.paidNow||0);
  return monthOf(t.date)<m?Math.max(plainNet(t),0):0;}
 function plainOpenInMonth(t,m){return monthOf(t.date)<=m?Math.max(plainNet(t),0):0;}
@@ -255,7 +263,7 @@ function holdActive(o,m){return !!(o&&o.toPayHold&&(!o.toPayHoldMonth||o.toPayHo
 // listed rows always add up to that figure, even when negative.
 function cashDelta(t){
  if(t.kind==='entry'&&!t.personId&&+t.paidNow)return t.type==='income'?+t.paidNow:-t.paidNow;
- if(t.kind==='payment')return t.type==='income'?+t.amount:-t.amount;
+ if(t.kind==='payment')return t.type==='income'?+t.amount:-t.amount; // incl. plainEntryId collections, dated when collected
  if(t.kind==='extraReturn')return t.type==='income'?-t.amount:+t.amount;
  return 0;}
 function cashMovements(m){
@@ -524,24 +532,132 @@ async function ensureMonthlyAuto(){
     if(!ok){autoTried.set(key,Date.now()-5000);clearTimeout(autoRetryTimer);autoRetryTimer=setTimeout(ensureMonthlyAuto,6000);}
    }).finally(()=>autoEnsuring.delete(key)));}}
  if(jobs.length)await Promise.allSettled(jobs);}
-setInterval(()=>{ensureMonthlyAuto();},30000);
+setInterval(()=>{ensureMonthlyAuto();ensureNextMonthIncome();},30000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)ensureMonthlyAuto();});
 window.addEventListener('focus',()=>ensureMonthlyAuto());
-async function deleteTx(t){if(t.autoKey){
+
+// Next Month Income (selected Expense only): a plain Expense entry
+// with nextMonthIncome ON creates exactly ONE plain Income entry in
+// the month after the expense month (same name/category/amount,
+// dated the 1st, Received now 0), so it counts in that month's
+// Total Income + To receive and moves no Cash until collected.
+// Nothing is created before that next month arrives; turning it ON
+// on an older expense (e.g. December Rop edited in January) creates
+// the January entry at once. The linked entry has a deterministic
+// doc id + nextMonthIncomeFrom=<source id>, so reloads/edits never
+// duplicate it. While it is still unpaid AND untouched, source
+// name/category/amount/date edits sync into it. Once any amount is
+// received, or the linked entry itself was edited, it is preserved
+// exactly as-is: source edits, turning OFF and deleting the source
+// never change or remove received/edited income. Turning OFF (or
+// deleting the source) removes only an unpaid, untouched linked
+// entry. Deleting the linked entry itself turns the source OFF, so
+// it is not recreated. Collections are payment rows dated the day
+// collected (plainEntryId=<linked id>), so Cash lands in the
+// collection month, the remaining balance carries in To receive,
+// and a completed entry does not reappear next month.
+const nmiEnsuring=new Set(),nmiDeleting=new Set(),nmiTried=new Map();
+function nmiDocId(sourceId){return 'nmi_'+String(sourceId).replace(/[^A-Za-z0-9_-]/g,c=>'%'+c.charCodeAt(0).toString(16).padStart(2,'0'));}
+function nmiTargetMonth(source){const m=normMonth(source&&source.date);return m?addMonths(m,1):'';}
+function nmiIsSource(t){return !!(t&&t.kind==='entry'&&!t.personId&&t.type==='expense'&&t.nextMonthIncome);}
+function nmiLinkedFor(sourceId){return txs.find(t=>t.nextMonthIncomeFrom===sourceId||t.id===nmiDocId(sourceId));}
+function nmiReceived(linked){return (+linked.paidNow||0)+plainCollected(linked);}
+function nmiIsEdited(linked){
+ return linked.name!==linked.nmiName||(linked.category||'')!==(linked.nmiCategory||'')
+  ||+linked.amount!==+linked.nmiAmount||linked.date!==linked.nmiDate;}
+function nmiRemovable(linked){return nmiReceived(linked)<=0&&!nmiIsEdited(linked);}
+function nmiData(source){const target=nmiTargetMonth(source);
+ return {personId:null,name:source.name||'',amount:+source.amount||0,type:'income',
+  category:source.category||'',date:target+'-01',kind:'entry',manualAdd:true,paidNow:0,
+  note:'',nextMonthIncomeFrom:source.id,nmiName:source.name||'',
+  nmiCategory:source.category||'',nmiAmount:+source.amount||0,nmiDate:target+'-01',ts:Date.now()};}
+async function writeDeterministic(docId,data){
+ const timed=(pr,ms)=>Promise.race([pr,new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),ms))]);
+ try{await timed(FB.setDoc(docRef('transactions',docId),data),10000);
+  if(FB.getDoc){const snap=await timed(FB.getDoc(docRef('transactions',docId)),10000);
+   if(snap&&typeof snap.exists==='function'&&!snap.exists())throw new Error('write not visible');}
+  return true;}
+ catch(e){console.warn('Budget deterministic write failed, retrying via addDoc',docId,e&&e.code);
+  try{await timed(FB.addDoc(col('transactions'),data),10000);return true;}
+  catch(e2){console.warn('Budget deterministic write failed again, will retry',docId,e2&&e2.code);return false;}}}
+async function syncNextMonthIncome(source,force){
+ if(!uid||!FB||!source||!source.id)return;
+ const linked=nmiLinkedFor(source.id),target=nmiTargetMonth(source);
+ if(!nmiIsSource(source)||!target||target>curMonth()||+source.amount<=0){
+  if(linked&&nmiRemovable(linked)&&!nmiDeleting.has(linked.id)){
+   nmiDeleting.add(linked.id);
+   try{await FB.deleteDoc(docRef('transactions',linked.id));}
+   catch(e){console.warn('Budget Next Month Income remove failed',e&&e.code);}
+   finally{nmiTried.delete(source.id);setTimeout(()=>nmiDeleting.delete(linked.id),5000);}}
+  return;}
+ if(linked){
+  if(nmiRemovable(linked)){
+   const d=nmiData(source);
+   if(linked.name!==d.name||(linked.category||'')!==d.category||+linked.amount!==d.amount||linked.date!==d.date){
+    try{await FB.updateDoc(docRef('transactions',linked.id),
+     {name:d.name,category:d.category,amount:d.amount,date:d.date,
+      nmiName:d.nmiName,nmiCategory:d.nmiCategory,nmiAmount:d.nmiAmount,nmiDate:d.nmiDate});}
+    catch(e){console.warn('Budget Next Month Income sync failed',e&&e.code);}}}
+  return;}
+ if(nmiEnsuring.has(source.id))return;
+ if(!force&&Date.now()-(nmiTried.get(source.id)||0)<10000)return;
+ nmiEnsuring.add(source.id);nmiTried.set(source.id,Date.now());
+ try{const ok=await writeDeterministic(nmiDocId(source.id),nmiData(source));
+  if(!ok)nmiTried.set(source.id,Date.now()-5000);}
+ finally{nmiEnsuring.delete(source.id);}}
+async function adjustPlainReceived(linked,targetReceived){
+ // Edit "Received now" on a linked income: only the CHANGE moves,
+ // as a collection dated today, so Cash lands in the collection
+ // month (not the entry month). Reducing it reverses the newest
+ // collections first, then the stored paidNow base.
+ const target=Math.max(0,Math.min(targetReceived,+linked.amount||0));
+ let delta=target-nmiReceived(linked);
+ if(delta>0){await FB.addDoc(col('transactions'),{personId:null,plainEntryId:linked.id,
+   name:linked.name,amount:delta,type:'income',category:linked.category||'',
+   date:today(),kind:'payment',note:'',ts:Date.now()});return;}
+ if(delta<0){let cut=-delta;
+  const cols=txs.filter(x=>x.kind==='payment'&&x.plainEntryId===linked.id)
+   .sort((a,b)=>String(b.date).localeCompare(String(a.date))||((b.ts||0)-(a.ts||0)));
+  for(const c of cols){if(cut<=0)break;const take=Math.min(cut,+c.amount||0);
+   if(take>=+c.amount)await FB.deleteDoc(docRef('transactions',c.id));
+   else await FB.updateDoc(docRef('transactions',c.id),{amount:+c.amount-take});
+   cut-=take;}
+  if(cut>0)await FB.updateDoc(docRef('transactions',linked.id),
+   {paidNow:Math.max(0,(+linked.paidNow||0)-cut)});}}
+async function ensureNextMonthIncome(){
+ if(!uid||!FB||!autoLoaded.txs)return;
+ // Sources that are ON and due, plus linked entries whose source
+ // was turned OFF / deleted / converted (orphan cleanup above).
+ const jobs=txs.filter(t=>nmiIsSource(t)).map(t=>syncNextMonthIncome(t));
+ txs.filter(t=>t.nextMonthIncomeFrom&&!txs.some(x=>x.id===t.nextMonthIncomeFrom&&nmiIsSource(x)))
+  .forEach(linked=>{const src=txs.find(x=>x.id===linked.nextMonthIncomeFrom);
+   jobs.push(syncNextMonthIncome(src||{id:linked.nextMonthIncomeFrom}));});
+ if(jobs.length)await Promise.allSettled(jobs);}
+async function deleteTx(t){
+ if(t.nextMonthIncomeFrom){
+  const src=txs.find(x=>x.id===t.nextMonthIncomeFrom);
+  if(src&&src.nextMonthIncome){src.nextMonthIncome=false;
+   try{await FB.updateDoc(docRef('transactions',src.id),{nextMonthIncome:false});}catch(e){}}
+  nmiTried.delete(t.nextMonthIncomeFrom);
+  for(const c of txs.filter(x=>x.kind==='payment'&&x.plainEntryId===t.id))
+   await FB.deleteDoc(docRef('transactions',c.id));}
+ if(t.autoKey){
   // Deleting a forced entry must stick: drop the force stamp first,
   // then write the deleted marker as usual.
   const p=persons.find(x=>x.id===t.personId);
   if(p&&autoForceMonth(p)===normMonth(t.date)){p.autoForceMonth='';
    try{await FB.updateDoc(docRef('persons',p.id),{autoForceMonth:''});}catch(e){}}
   autoDone.add(autoDocId(t.autoKey));try{await FB.setDoc(docRef('settings',autoDocId(t.autoKey)),{done:true,autoKey:t.autoKey});}catch(e){}}
- await FB.deleteDoc(docRef('transactions',t.id));}
+ await FB.deleteDoc(docRef('transactions',t.id));
+ if(nmiIsSource(t)){const linked=nmiLinkedFor(t.id);
+  if(linked&&nmiRemovable(linked))await FB.deleteDoc(docRef('transactions',linked.id));}}
 function nav(){const items=[['home','Dashboard'],['people','Customers'],['transactions','Transactions'],['full','Full Paid'],['categories','Categories']];
  $('nav').innerHTML=items.map(([k,l])=>`<button data-tab="${k}" class="${tab===k?'on':''}">${l}</button>`).join('');
  $('nav').querySelectorAll('button').forEach(b=>b.onclick=()=>{navStack=[];tab=b.dataset.tab;screen=null;if(tab!=='home')ensureGuard();render();});}
 function header(){return `<div class="monthbar"><button id="prevM">‹</button><h2>${esc(monthLabel())}</h2><button id="nextM">›</button></div>`;}
 function bindHeader(){const b=$('signOut');if(b)b.onclick=()=>FB.signOut(auth);
  const pv=$('prevM'),nx=$('nextM');if(pv)pv.onclick=()=>shiftMonth(-1);if(nx)nx.onclick=()=>shiftMonth(1);}
-function render(){if(!monthPinned&&month!==curMonth())month=curMonth();ensureMonthlyAuto();nav();$('nav').style.display=screen?'none':'flex';const v=$('mainView');if(screen){renderScreen(v);return;}
+function render(){if(!monthPinned&&month!==curMonth())month=curMonth();ensureMonthlyAuto();ensureNextMonthIncome();nav();$('nav').style.display=screen?'none':'flex';const v=$('mainView');if(screen){renderScreen(v);return;}
  const wasSearch=document.activeElement&&document.activeElement.id==='custSearch',caret=wasSearch?document.activeElement.selectionStart:null;
  if(tab==='home'){v.innerHTML=homeHtml();bindHome();}
  else if(tab==='people'){v.innerHTML=peopleHtml();bindPeople();}
@@ -554,7 +670,8 @@ function homeHtml(){const t=totals();
  const partial=persons.filter(p=>{if(monthOf(p.date)>month)return false;
   const c=personCalc(p,month);
   return c.balance>0||(c.balance===0&&zeroAutoPending(p,month));});
- const entries=txs.filter(x=>x.kind==='entry'&&!x.personId&&monthOf(x.date)===month&&(x.manualAdd||!matchPerson(x.name,x.type==='expense'?'pay':'receive')));
+ const entries=txs.filter(x=>x.kind==='entry'&&!x.personId&&!x.nextMonthIncomeFrom&&monthOf(x.date)===month&&(x.manualAdd||!matchPerson(x.name,x.type==='expense'?'pay':'receive')));
+ const plainPartial=txs.filter(x=>x.nextMonthIncomeFrom&&x.kind==='entry'&&monthOf(x.date)<=month&&plainNet(x)>0);
  return `${header()}
  <div class="card cash" data-breakdown="cash"><div class="lbl">Cash in hand ›</div><div class="big">${fmt(t.cash)}</div></div>
  <div class="grid">
@@ -564,7 +681,7 @@ function homeHtml(){const t=totals();
  <div class="card stat paycard" data-breakdown="toPay"><div class="lbl">To pay ›</div><div class="big topay">${fmt(t.toPay)}</div>${t.toPayHold>0?`<div class="lbl">Hold ${fmt(t.toPayHold)} (${t.toPayHoldCount})</div>`:''}</div></div>
  ${t.extras.length?`<div class="redbox"><h3 style="margin-top:0">Extra</h3>${t.extras.map(({p,extra})=>`<div class="row"><b>${esc(p.name)}</b><b class="topay">${fmt(extra)}</b></div><button class="redb" data-extra="${p.id}" data-extra-amt="${extra}" style="margin-top:8px">Extra Returned</button>`).join('')}</div>`:''}
  <button class="orange" id="addBtn" style="width:100%;border-radius:15.5px;padding:12.5px;margin-top:9.5px">+ Add</button>
- ${partial.length?`<h3>Partial Payment</h3>${partial.map(p=>{const c=personCalc(p,month);return `<div class="card"><div class="row"><b>${esc(p.name)}</b><b class="${c.paid>0?'part':(p.kind==='pay'?'topay':'torecv')}">${fmt(c.balance)}</b></div><div class="grid" style="margin-top:8px"><button class="orange" data-partial="${p.id}">+ Partial Payment</button><button class="green" data-fullpay="${p.id}">Full Payment ✓</button></div></div>`;}).join('')}`:''}
+ ${(partial.length||plainPartial.length)?`<h3>Partial Payment</h3>${plainPartial.map(x=>`<div class="card"><div class="row"><b>${esc(x.name||'')}</b><b class="${plainCollected(x)>0||+x.paidNow>0?'part':'torecv'}">${fmt(plainNet(x))}</b></div><div class="grid" style="margin-top:8px"><button class="orange" data-plainpartial="${x.id}">+ Partial Payment</button><button class="green" data-plainfull="${x.id}">Full Payment ✓</button></div></div>`).join('')}${partial.map(p=>{const c=personCalc(p,month);return `<div class="card"><div class="row"><b>${esc(p.name)}</b><b class="${c.paid>0?'part':(p.kind==='pay'?'topay':'torecv')}">${fmt(c.balance)}</b></div><div class="grid" style="margin-top:8px"><button class="orange" data-partial="${p.id}">+ Partial Payment</button><button class="green" data-fullpay="${p.id}">Full Payment ✓</button></div></div>`;}).join('')}`:''}
  ${entries.length?`<h3>${esc(monthLabel())} entries</h3>${entries.map(x=>`<div class="card"><div class="row"><b>${esc(x.name||'')}</b><span><b class="${x.type==='income'?'recv':'topay'}">${x.type==='income'?'+':'−'}${fmt(x.amount)}</b> <button class="del" data-delentry="${x.id}">🗑</button></span></div>${x.manualAdd?'':`<div class="grid" style="margin-top:9.5px"><button class="orange" data-entrypartial="${x.id}">+ Partial Payment</button><button class="green" data-entryfull="${x.id}">Full Payment ✓</button></div>`}</div>`).join('')}`:''}`;}
 function shiftMonth(d){const a=month.split('-').map(Number);const dt=new Date(a[0],a[1]-1+d,1);
  month=dt.getFullYear()+'-'+String(dt.getMonth()+1).padStart(2,'0');monthPinned=month!==curMonth();render();}
@@ -573,6 +690,9 @@ function bindHome(){bindHeader();
  document.querySelectorAll('[data-breakdown]').forEach(el=>el.onclick=()=>openScreen({kind:'breakdown',which:el.dataset.breakdown}));
  $('addBtn').onclick=()=>openScreen({kind:'addentry'});
  document.querySelectorAll('[data-partial]').forEach(b=>b.onclick=()=>openScreen({kind:'partial',id:b.dataset.partial}));
+ document.querySelectorAll('[data-plainpartial]').forEach(b=>b.onclick=()=>openScreen({kind:'plainpartial',id:b.dataset.plainpartial}));
+ document.querySelectorAll('[data-plainfull]').forEach(b=>b.onclick=()=>once(async()=>{const x=txs.find(t=>t.id===b.dataset.plainfull);
+  if(x&&plainNet(x)>0)await FB.addDoc(col('transactions'),{personId:null,plainEntryId:x.id,name:x.name,amount:plainNet(x),type:'income',category:x.category||'',date:today(),kind:'payment',note:'Full',ts:Date.now()});}));
  document.querySelectorAll('[data-fullpay]').forEach(b=>b.onclick=()=>once(async()=>{const p=persons.find(x=>x.id===b.dataset.fullpay),c=personCalc(p);
   if(c.balance>0)await FB.addDoc(col('transactions'),{personId:p.id,name:p.name,amount:c.balance,type:p.kind==='pay'?'expense':'income',category:p.category||'',date:today(),kind:'payment',note:'Full',ts:Date.now()});}));
  document.querySelectorAll('[data-entrypartial]').forEach(b=>b.onclick=()=>{const x=txs.find(t=>t.id===b.dataset.entrypartial);
@@ -705,6 +825,7 @@ function renderScreen(v){const s=screen;
    <label>Date</label><input id="fDate" type="date" value="${defDate}">
    <label>Note</label><input id="fNote">
    <label id="recvLbl">Received now (AED)</label><input id="fRecv" type="number" min="0" step="0.01" placeholder="40">
+   <div class="autorow" id="nmiRow" style="display:none"><input type="checkbox" id="fNmi"><span>Next Month Income</span></div>
    <button class="orange" id="save" style="width:100%;padding:12.5px">Save ✓</button></div>`;
   const oldNames=()=>{const seen=new Map();
    txs.filter(t=>!t.personId&&t.name).forEach(t=>{const k=t.name.trim().toLowerCase();if(k&&!seen.has(k))seen.set(k,t.name.trim());});
@@ -716,14 +837,17 @@ function renderScreen(v){const s=screen;
    box.querySelectorAll('[data-sug]').forEach(b=>b.onclick=()=>{$('fName').value=b.dataset.sug;updSug();$('fAmt').focus();});};
   const syncForm=()=>{const cur=$('fCat').value;$('fCat').innerHTML=catOptions(addType,cur);
    $('togInc').classList.toggle('on',addType==='income');$('togExp').classList.toggle('on',addType==='expense');
-   $('recvLbl').textContent=addType==='expense'?'Paid now (AED)':'Received now (AED)';};
+   $('recvLbl').textContent=addType==='expense'?'Paid now (AED)':'Received now (AED)';
+   $('nmiRow').style.display=addType==='expense'?'flex':'none';};
   $('togInc').onclick=()=>{addType='income';syncForm();};
   $('togExp').onclick=()=>{addType='expense';syncForm();};
   $('fName').oninput=updSug;syncForm();
   $('save').onclick=()=>once(async()=>{const amt=+$('fAmt').value||0,rec=+$('fRecv').value||0,date=$('fDate').value||defDate;
    const name=$('fName').value.trim();if(!name||amt<=0)return;
+   const nmi=addType==='expense'&&$('fNmi').checked;
    // + Add: one plain transaction only. Never a customer, never linked to a customer.
-   await FB.addDoc(col('transactions'),{personId:null,name,amount:amt,type:addType,category:$('fCat').value||'',date,kind:'entry',manualAdd:true,paidNow:rec,note:$('fNote').value,ts:Date.now()});
+   const ref=await FB.addDoc(col('transactions'),{personId:null,name,amount:amt,type:addType,category:$('fCat').value||'',date,kind:'entry',manualAdd:true,paidNow:rec,note:$('fNote').value,nextMonthIncome:nmi,ts:Date.now()});
+   if(nmi&&ref&&ref.id)await syncNextMonthIncome({id:ref.id,personId:null,name,amount:amt,type:'expense',category:$('fCat').value||'',date,kind:'entry',nextMonthIncome:true},true);
    closeScreen('transactions');});}
  else if(s.kind==='customer'){const p=s.id?persons.find(x=>x.id===s.id):null;const pf=s.prefill||{};
   let kind=p?p.kind:(pf.kind||'receive');
@@ -836,6 +960,19 @@ function renderScreen(v){const s=screen;
    const amt=+$('fAmt').value||0;if(amt<=0)return;
    await FB.addDoc(col('transactions'),{personId:p.id,name:p.name,amount:amt,type:p.kind==='pay'?'expense':'income',category:p.category||'',date:$('fDate').value||today(),kind:'payment',note:$('fNote').value,ts:Date.now()});
    closeScreen();});}
+ else if(s.kind==='plainpartial'){const x=txs.find(t=>t.id===s.id);if(!x){closeScreen();return;}
+  const bal=Math.max(0,plainNet(x));
+  v.innerHTML=`${backBtn()}<div class="formcard"><h2>${esc(x.name||'')} — Partial Payment</h2>
+  <label>Received now (AED)</label><input id="fAmt" type="number" min="0" step="0.01" value="${bal}">
+  <div class="balbox" id="balBox"></div>
+  <label>Date</label><input id="fDate" type="date" value="${today()}">
+  <button class="green" id="save" style="width:100%;padding:12.5px">Save ✓</button></div>`;
+  const updBal=()=>{const rec=+$('fAmt').value||0;
+   $('balBox').innerHTML=`Balance was ${fmt(bal)} − Received now ${fmt(rec)} =<br>New balance <b class="torecv">${fmt(bal-rec)}</b>`;};
+  $('fAmt').oninput=updBal;updBal();
+  $('save').onclick=()=>once(async()=>{const amt=Math.min(+$('fAmt').value||0,bal);if(amt<=0)return;
+   await FB.addDoc(col('transactions'),{personId:null,plainEntryId:x.id,name:x.name,amount:amt,type:'income',category:x.category||'',date:$('fDate').value||today(),kind:'payment',note:'',ts:Date.now()});
+   closeScreen();});}
  else if(s.kind==='category'){const type=s.type||'income';
   v.innerHTML=`${backBtn()}<div class="formcard"><h2>+ ${type==='income'?'Income':'Expense'} Category</h2>
   <label>Category name</label><input id="fName" placeholder="${type==='income'?'Internet Collection':'Room Expense'}">
@@ -850,7 +987,8 @@ function renderScreen(v){const s=screen;
    <label>Amount (AED)</label><input id="fAmt" type="number" min="0" step="0.01" value="${t.amount}">
    <label>Date</label><input id="fDate" type="date" value="${esc(t.date||today())}">
    <label>Note</label><input id="fNote" value="${esc(t.note||'')}">
-   <label id="recvLbl">Received now (AED)</label><input id="fRecv" type="number" min="0" step="0.01" value="${+t.paidNow||0}">
+   <label id="recvLbl">Received now (AED)</label><input id="fRecv" type="number" min="0" step="0.01" value="${t.nextMonthIncomeFrom?nmiReceived(t):(+t.paidNow||0)}">
+   <div class="autorow" id="nmiRow" style="display:none"><input type="checkbox" id="fNmi" ${t.nextMonthIncome?'checked':''}><span>Next Month Income</span></div>
    <button class="orange" id="save" style="width:100%;padding:12.5px">Save ✓</button></div>`;
    const oldNames=()=>{const seen=new Map();
     txs.filter(x=>!x.personId&&x.name).forEach(x=>{const k=x.name.trim().toLowerCase();if(k&&!seen.has(k))seen.set(k,x.name.trim());});
@@ -862,20 +1000,31 @@ function renderScreen(v){const s=screen;
     box.querySelectorAll('[data-sug]').forEach(b=>b.onclick=()=>{$('fName').value=b.dataset.sug;updSug();});};
    const syncForm=()=>{const cur=$('fCat').value||t.category;$('fCat').innerHTML=catOptions(addType,cur)+(t.category&&addType===t.type&&!cats.some(c=>c.type===addType&&c.name===t.category)?`<option selected>${esc(t.category)}</option>`:'');
     $('togInc').classList.toggle('on',addType==='income');$('togExp').classList.toggle('on',addType==='expense');
-    $('recvLbl').textContent=addType==='expense'?'Paid now (AED)':'Received now (AED)';};
+    $('recvLbl').textContent=addType==='expense'?'Paid now (AED)':'Received now (AED)';
+    $('nmiRow').style.display=addType==='expense'?'flex':'none';};
    $('togInc').onclick=()=>{addType='income';syncForm();};
    $('togExp').onclick=()=>{addType='expense';syncForm();};
    $('fName').oninput=updSug;syncForm();
    $('save').onclick=()=>once(async()=>{const name=$('fName').value.trim(),amt=+$('fAmt').value||0;if(!name||amt<=0)return;
-    await FB.updateDoc(docRef('transactions',t.id),{personId:null,name,amount:amt,type:addType,category:$('fCat').value||'',date:$('fDate').value||today(),note:$('fNote').value,paidNow:+$('fRecv').value||0,manualAdd:true,kind:'entry'});
+    const nmi=addType==='expense'&&$('fNmi').checked,date=$('fDate').value||today(),category=$('fCat').value||'';
+    const isLinked=!!t.nextMonthIncomeFrom&&addType==='income';
+    await FB.updateDoc(docRef('transactions',t.id),{personId:null,name,amount:amt,type:addType,category,date,note:$('fNote').value,paidNow:isLinked?(+t.paidNow||0):(+$('fRecv').value||0),manualAdd:true,kind:'entry',nextMonthIncome:nmi});
+    if(isLinked)await adjustPlainReceived({...t,name,amount:amt,category,date},+$('fRecv').value||0);
+    else await syncNextMonthIncome({id:t.id,personId:null,name,amount:amt,type:addType,category,date,kind:'entry',nextMonthIncome:nmi},true);
     closeScreen('transactions');});}
   else{
+  const nmiShow=t.kind==='entry'&&!t.personId&&t.type==='expense';
   v.innerHTML=`${backBtn()}<div class="formcard"><h2>Edit Entry</h2><label>Entry Name</label><input id="fName" value="${esc(t.name||'')}">
   <label>Amount (AED)</label><input id="fAmt" type="number" step="0.01" value="${t.amount}">
   <label>Category</label><select id="fCat">${catOptions(t.type,t.category)}${t.category&&!cats.some(c=>c.type===t.type&&c.name===t.category)?`<option selected>${esc(t.category)}</option>`:''}</select>
   <label>Date</label><input id="fDate" type="date" value="${esc(t.date||today())}">
+  ${nmiShow?`<div class="autorow"><input type="checkbox" id="fNmi" ${t.nextMonthIncome?'checked':''}><span>Next Month Income</span></div>`:''}
   <button class="green" id="save" style="width:100%;padding:12.5px">Save ✓</button></div>`;
-  $('save').onclick=()=>once(async()=>{await FB.updateDoc(docRef('transactions',t.id),{name:$('fName').value.trim(),amount:+$('fAmt').value||0,category:$('fCat').value,date:$('fDate').value});closeScreen();});}}
+  $('save').onclick=()=>once(async()=>{const name=$('fName').value.trim(),amt=+$('fAmt').value||0;
+   const nmi=nmiShow&&$('fNmi').checked;
+   await FB.updateDoc(docRef('transactions',t.id),{name,amount:amt,category:$('fCat').value,date:$('fDate').value,...(nmiShow?{nextMonthIncome:nmi}:{})});
+   if(nmiShow)await syncNextMonthIncome({id:t.id,personId:null,name,amount:amt,type:t.type,category:$('fCat').value,date:$('fDate').value,kind:'entry',nextMonthIncome:nmi},true);
+   closeScreen();});}}
  const b=$('back');if(b)b.onclick=()=>{if(!stepBack())closeScreen();};
 }
 </script>
