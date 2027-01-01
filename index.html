@@ -258,12 +258,37 @@ function autoDocId(key){return 'auto_'+String(key).replace(/[^A-Za-z0-9_-]/g,c=>
 // legacy person-only marker) must never block a new month. Check both
 // the encoded id and the raw id older versions wrote.
 function autoDeleted(key){return autoDone.has(autoDocId(key))||autoDone.has('auto_'+key);}
+// Toggle ON is an explicit instruction: this month's entry must come.
+// It stamps autoForceMonth=<current month> on the person and clears
+// this month's deleted-auto marker, so ensureMonthlyAuto creates the
+// current-month entry even if the customer looks genuinely new this
+// month or that entry was deleted earlier this month. The stamp is
+// cleared once the entry exists (or if it is deleted again), so
+// normal auto behaviour -- including a later deletion sticking --
+// is unchanged. Other months' markers are never touched.
+function autoForceMonth(p){return normMonth(p&&p.autoForceMonth);}
+const autoForceClearing=new Set();
+async function clearAutoDeleted(key){
+ autoDone.delete(autoDocId(key));autoDone.delete('auto_'+key);autoTried.delete(key);
+ await Promise.allSettled([FB.deleteDoc(docRef('settings',autoDocId(key))),
+  FB.deleteDoc(docRef('settings','auto_'+key))]);}
+function clearAutoForce(p){
+ if(!p||autoForceClearing.has(p.id))return;
+ autoForceClearing.add(p.id);p.autoForceMonth='';
+ FB.updateDoc(docRef('persons',p.id),{autoForceMonth:''})
+  .catch(e=>console.warn('Budget auto force clear failed',e&&e.code))
+  .finally(()=>setTimeout(()=>autoForceClearing.delete(p.id),5000));}
 function cleanupDeletedAuto(){if(!uid||!FB)return;
  // A settings marker only exists because that month's auto entry was
  // deleted. If the settings snapshot arrived late and the entry was
  // recreated in the meantime, remove it again so a deleted auto stays
- // deleted -- for that month only.
- txs.filter(t=>t.autoKey&&autoDeleted(t.autoKey)).forEach(t=>{FB.deleteDoc(docRef('transactions',t.id)).catch(e=>console.warn('Budget deleted-auto cleanup failed',e&&e.code));});}
+ // deleted -- for that month only. Exception: a Toggle-ON forced
+ // entry for that month is kept even if a stale marker snapshot
+ // arrives after the marker was cleared.
+ txs.filter(t=>{if(!t.autoKey||!autoDeleted(t.autoKey))return false;
+  const p=persons.find(x=>x.id===t.personId);
+  return !(p&&autoForceMonth(p)===normMonth(t.date));})
+ .forEach(t=>{FB.deleteDoc(docRef('transactions',t.id)).catch(e=>console.warn('Budget deleted-auto cleanup failed',e&&e.code));});}
 async function writeAuto(key,data){
  // Deterministic doc id first (idempotent). A hanging write must not
  // block the other customers, so time out and fall back to addDoc;
@@ -286,7 +311,9 @@ async function ensureMonthlyAuto(){
  // month AND already given an initial entry this month (that entry is
  // this month's charge; auto starts next month, no double charge).
  // Missed earlier months after the start month are backfilled (max
- // 24). Never a future month. Deleted-auto markers are honoured.
+ // 24). Never a future month. Deleted-auto markers are honoured,
+ // except a Toggle-ON forced current month (autoForceMonth), which
+ // also overrides the genuinely-new skip for the current month only.
  if(!uid||!FB||!autoLoaded.persons)return;
  if(!autoLoaded.txs||!autoLoaded.settings){
   if(!autoGateSince)autoGateSince=Date.now();
@@ -315,29 +342,43 @@ async function ensureMonthlyAuto(){
   // month: created this month, initial entry this month, auto start
   // not before this month, and no evidence of existing before it.
   const genuinelyNew=created===target&&initialThisMonth&&!priorTx&&!existedBefore&&!(start&&start<target);
+  const forced=autoForceMonth(p)===target;
   const months=new Set();
   if(start&&start<target){
    let m=addMonths(start,1);
    if(m<addMonths(target,-23))m=addMonths(target,-23);
    for(;m<=target;m=addMonths(m,1))months.add(m);}
-  if(!genuinelyNew)months.add(target);
+  if(!genuinelyNew||forced)months.add(target);
   for(const m of months){
    if(m>target)continue;
-   const key=p.id+'_'+m;
-   // Only THIS month's deletion marker blocks this month.
-   if(autoEnsuring.has(key)||autoDeleted(key))continue;
-   if(txs.some(t=>t.autoKey===key||t.id===autoDocId(key)||t.id==='auto_'+key))continue;
+   const key=p.id+'_'+m,forceThis=forced&&m===target;
+   // Only THIS month's deletion marker blocks this month, and a
+   // Toggle-ON force for this month overrides even that marker
+   // (toggleAuto already cleared it; this covers a stale snapshot).
+   if(autoEnsuring.has(key))continue;
+   if(autoDeleted(key)&&!forceThis)continue;
+   if(txs.some(t=>t.autoKey===key||t.id===autoDocId(key)||t.id==='auto_'+key)){
+    if(forceThis)clearAutoForce(p);continue;}
+   // Throttle still applies (toggleAuto cleared it, so the forced
+   // run is immediate; repeats wait, preventing duplicate writes).
    if(Date.now()-(autoTried.get(key)||0)<10000)continue;
    autoEnsuring.add(key);autoTried.set(key,Date.now());
    const data={personId:p.id,name:p.name||'',amount:amt,type:p.kind==='pay'?'expense':'income',category:p.category||'',date:m+'-01',kind:'entry',autoKey:key,note:'Monthly Auto',ts:Date.now()};
    jobs.push(writeAuto(key,data).then(ok=>{
+    if(ok&&forceThis)clearAutoForce(p);
     if(!ok){autoTried.set(key,Date.now()-5000);clearTimeout(autoRetryTimer);autoRetryTimer=setTimeout(ensureMonthlyAuto,6000);}
    }).finally(()=>autoEnsuring.delete(key)));}}
  if(jobs.length)await Promise.allSettled(jobs);}
 setInterval(()=>{ensureMonthlyAuto();},30000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)ensureMonthlyAuto();});
 window.addEventListener('focus',()=>ensureMonthlyAuto());
-async function deleteTx(t){if(t.autoKey){autoDone.add(autoDocId(t.autoKey));try{await FB.setDoc(docRef('settings',autoDocId(t.autoKey)),{done:true,autoKey:t.autoKey});}catch(e){}}
+async function deleteTx(t){if(t.autoKey){
+  // Deleting a forced entry must stick: drop the force stamp first,
+  // then write the deleted marker as usual.
+  const p=persons.find(x=>x.id===t.personId);
+  if(p&&autoForceMonth(p)===normMonth(t.date)){p.autoForceMonth='';
+   try{await FB.updateDoc(docRef('persons',p.id),{autoForceMonth:''});}catch(e){}}
+  autoDone.add(autoDocId(t.autoKey));try{await FB.setDoc(docRef('settings',autoDocId(t.autoKey)),{done:true,autoKey:t.autoKey});}catch(e){}}
  await FB.deleteDoc(docRef('transactions',t.id));}
 function nav(){const items=[['home','Dashboard'],['people','Customers'],['transactions','Transactions'],['full','Full Paid'],['categories','Categories']];
  $('nav').innerHTML=items.map(([k,l])=>`<button data-tab="${k}" class="${tab===k?'on':''}">${l}</button>`).join('');
@@ -411,10 +452,18 @@ function peopleHtml(){const shown=custShown();
  <div>${['all',...present].map(c=>`<button class="chipbtn ${custCat===c?'green':'ghost'}" data-custcat="${esc(c)}">${esc(c==='all'?'All Categories':c)}</button>`).join('')}</div>
  <div id="custList">${custListHtml(shown)}</div>`;}
 async function toggleAuto(p,on){if(!p)return;
- if(on){const start=addMonths(curMonth(),-1);
-  await FB.updateDoc(docRef('persons',p.id),{monthlyAuto:true,autoActive:true,monthlyAmount:autoAmount(p)||personCalc(p).owed,autoStartMonth:start});
-  setTimeout(ensureMonthlyAuto,800);}
- else await FB.updateDoc(docRef('persons',p.id),{monthlyAuto:true,autoActive:false});}
+ if(on){const start=addMonths(curMonth(),-1),target=curMonth();
+  // Explicit ON: clear this month's deleted marker first, then stamp
+  // the force month so this month's entry is created even if the
+  // customer looks new this month. Local fields are updated too, so
+  // ensureMonthlyAuto does not have to wait for the snapshot.
+  await clearAutoDeleted(p.id+'_'+target);
+  await FB.updateDoc(docRef('persons',p.id),{monthlyAuto:true,autoActive:true,monthlyAmount:autoAmount(p)||personCalc(p).owed,autoStartMonth:start,autoForceMonth:target});
+  p.monthlyAuto=true;p.autoActive=true;p.autoStartMonth=start;p.autoForceMonth=target;
+  if(!autoAmount(p))p.monthlyAmount=personCalc(p).owed;
+  ensureMonthlyAuto();setTimeout(ensureMonthlyAuto,800);}
+ else{p.autoActive=false;p.autoForceMonth='';
+  await FB.updateDoc(docRef('persons',p.id),{monthlyAuto:true,autoActive:false,autoForceMonth:''});}}
 function bindCustCards(){
  document.querySelectorAll('#custList .toggle').forEach(t=>t.onclick=e=>e.stopPropagation());
  document.querySelectorAll('#custList [data-auto]').forEach(cb=>{cb.onclick=e=>e.stopPropagation();
@@ -551,9 +600,14 @@ function renderScreen(v){const s=screen;
     await FB.addDoc(col('transactions'),{personId:matched.id,name:matched.name,amount:rec,type:effKind==='pay'?'expense':'income',category:$('fCat').value||matched.category||'',date,kind:'payment',note:$('fNote').value,ts:Date.now()});
    }else if(p){
     const turningOn=$('fAuto').checked&&!autoIsOn(p);
+    // Turning Auto ON in Edit is the same explicit instruction as the
+    // toggle: clear this month's deleted marker and force this
+    // month's entry. Staying ON keeps any pending force; OFF clears it.
+    if(turningOn)await clearAutoDeleted(p.id+'_'+curMonth());
     const data={name,kind:effKind,category:$('fCat').value,date,monthlyAuto:$('fAuto').checked,
      autoActive:$('fAuto').checked,
      autoStartMonth:$('fAuto').checked?(turningOn?addMonths(curMonth(),-1):(normMonth(p.autoStartMonth)||addMonths(curMonth(),-1))):'',
+     autoForceMonth:$('fAuto').checked?(turningOn?curMonth():(p.autoForceMonth||'')):'',
      monthlyAmount:autoAmount(p)||amt,note:$('fNote').value};
     await FB.updateDoc(docRef('persons',p.id),data);
     const diff=amt-personCalc(p).owed;
