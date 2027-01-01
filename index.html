@@ -652,59 +652,37 @@ async function deleteTx(t){
  if(nmiIsSource(t)){const linked=nmiLinkedFor(t.id);
   if(linked&&nmiRemovable(linked))await FB.deleteDoc(docRef('transactions',linked.id));}}
 
-// Tally: two months together (salary + side income + expenses that
-// come back / are paid next month, credit-card style). Each month
-// shows exactly its Dashboard figures (totals(m): month-scoped, a
-// completed earlier payment is not re-added, only the remaining
-// balance carries, Cash is that month's cash only). The COMBINED
-// Income/Expense count every amount ONCE across the two months:
-// first month's Dashboard total (which already includes any balance
-// carried into it) plus only the NEW amounts that arose in the
-// second month. A balance still open at the end of month 1 is in
-// month 2's Dashboard total as carry, so adding both Dashboard
-// totals would count it twice; that carried part (breakdown rows
-// tagged carry) is left out of the combined figure and shown as
-// "Carried" when it is above 0, so Combined = Month1 + Month2 -
-// Carried. A Next Month Income pair cancels in Balance (December
-// expense, January income, same amount). An unpaid credit-card
-// expense stays in To Pay at the end of month 2; paying it moves
-// Cash in the payment month only, never Expense again. To Receive /
-// To Pay are the open balances at the end of month 2, To Pay after
-// Hold, with the gross and held amounts shown when Hold is on.
-// Category totals use the same once-counted rows, so they add up
-// to the combined Income/Expense (Salary, Side Income, ...).
-function tallyCalc(first){
- const second=addMonths(first,1),a=totals(first),b=totals(second);
- const rowsIn=(kind,m)=>breakdownRows(kind,m);
- const carryOf=kind=>rowsIn(kind,second).filter(r=>r.carry).reduce((sum,r)=>sum+r.amount,0);
- const carryIncome=carryOf('totalIncome'),carryExpense=carryOf('totalExpense');
- const income=a.totalIncome+b.totalIncome-carryIncome;
- const expense=a.totalExpense+b.totalExpense-carryExpense;
- const catMap=new Map();
- const addCats=(kind,m,skipCarry)=>rowsIn(kind,m).forEach(r=>{
-  if(skipCarry&&r.carry)return;
-  const type=kind==='totalIncome'?'income':'expense',key=type+'\0'+r.category;
-  const cur=catMap.get(key)||{category:r.category,type,total:0};cur.total+=r.amount;catMap.set(key,cur);});
- addCats('totalIncome',first,false);addCats('totalIncome',second,true);
- addCats('totalExpense',first,false);addCats('totalExpense',second,true);
+// Tally: one selected month only. Every figure is that month's
+// Dashboard figure (totals(m): month-scoped, a completed earlier
+// payment is not re-added, only the remaining balance carries,
+// Cash is that month's cash only, Hold subtracts from To Pay).
+// Balance is Total Income minus Total Expense for the selected
+// month. Category totals are built from the same breakdown rows
+// behind the Dashboard Total Income / Total Expense cards, so
+// they add up to those totals (Salary, Side Income, ...).
+function tallyCalc(m){
+ const t=totals(m),catMap=new Map();
+ const addCats=(kind,type)=>breakdownRows(kind,m).forEach(r=>{
+  const key=type+'\0'+r.category;
+  const cur=catMap.get(key)||{category:r.category,type,total:0};
+  cur.total+=r.amount;catMap.set(key,cur);});
+ addCats('totalIncome','income');addCats('totalExpense','expense');
  const categories=[...catMap.values()].filter(c=>c.total!==0)
   .sort((x,y)=>x.type===y.type?y.total-x.total:(x.type==='income'?-1:1));
- return{first,second,a,b,carryIncome,carryExpense,income,expense,
-  balance:income-expense,cash:a.cash+b.cash,
-  toReceive:b.toReceive,toPay:b.toPay,toPayGross:b.toPayGross,
-  toPayHold:b.toPayHold,toPayHoldCount:b.toPayHoldCount,categories};}
+ return{month:m,totalIncome:t.totalIncome,totalExpense:t.totalExpense,
+  balance:t.totalIncome-t.totalExpense,cash:t.cash,
+  toReceive:t.toReceive,toPay:t.toPay,toPayGross:t.toPayGross,
+  toPayHold:t.toPayHold,toPayHoldCount:t.toPayHoldCount,categories};}
 function tallyHtml(){
- if(!tallyMonth)tallyMonth=addMonths(curMonth(),-1);
+ if(!tallyMonth)tallyMonth=month;
  const t=tallyCalc(tallyMonth);
  const line=(label,amt,cls)=>`<div class="listrow"><span style="font-size:14px">${esc(label)}</span><b class="${cls||''}">${fmt(amt)}</b></div>`;
- const monthCard=(m,x)=>`<h3>${esc(monthLabel(m))}</h3><div class="listcard">${line('Total Income',x.totalIncome,'recv')}${line('Total Expense',x.totalExpense,'topay')}${line('Cash in hand',x.cash,x.cash<0?'topay':'recv')}</div>`;
  const cats=type=>t.categories.filter(c=>c.type===type);
  const catCard=(title,list,cls,sign)=>list.length?`<h3>${title}</h3><div class="listcard">${list.map(c=>`<div class="listrow"><span style="font-size:14px">${esc(c.category)}</span><b class="${cls}">${sign}${fmt(c.total)}</b></div>`).join('')}</div>`:'';
  return `${backBtn()}<div class="monthbar"><button id="tallyPrev">‹</button><h2>Tally</h2><button id="tallyNext">›</button></div>
  <input id="tallyMonthInput" type="month" value="${esc(tallyMonth)}">
- ${monthCard(t.first,t.a)}${monthCard(t.second,t.b)}
- <h3>${esc(monthLabel(t.first))} + ${esc(monthLabel(t.second))}</h3>
- <div class="listcard">${line('Total Income',t.income,'recv')}${line('Total Expense',t.expense,'topay')}${t.carryIncome>0?line('Carried Income',t.carryIncome,'torecv'):''}${t.carryExpense>0?line('Carried Expense',t.carryExpense,'topay'):''}${line('Balance',t.balance,t.balance<0?'topay':'recv')}${line('Cash in hand',t.cash,t.cash<0?'topay':'recv')}</div>
+ <h3>${esc(monthLabel(t.month))}</h3>
+ <div class="listcard">${line('Total Income',t.totalIncome,'recv')}${line('Total Expense',t.totalExpense,'topay')}${line('Balance',t.balance,t.balance<0?'topay':'recv')}${line('Cash in hand',t.cash,t.cash<0?'topay':'recv')}</div>
  <div class="listcard" style="margin-top:9.5px">${line('To receive',t.toReceive,'torecv')}${t.toPayHold>0?line('To pay',t.toPayGross,'topay')+line('Hold ('+t.toPayHoldCount+')',t.toPayHold,'part'):''}${line(t.toPayHold>0?'To pay after Hold':'To pay',t.toPay,'topay')}</div>
  ${catCard('Income Categories',cats('income'),'recv','+')}${catCard('Expense Categories',cats('expense'),'topay','−')}`;}
 function bindTally(){
@@ -741,7 +719,6 @@ function homeHtml(){const t=totals();
  <div class="card stat paycard" data-breakdown="toPay"><div class="lbl">To pay ›</div><div class="big topay">${fmt(t.toPay)}</div>${t.toPayHold>0?`<div class="lbl">Hold ${fmt(t.toPayHold)} (${t.toPayHoldCount})</div>`:''}</div></div>
  ${t.extras.length?`<div class="redbox"><h3 style="margin-top:0">Extra</h3>${t.extras.map(({p,extra})=>`<div class="row"><b>${esc(p.name)}</b><b class="topay">${fmt(extra)}</b></div><button class="redb" data-extra="${p.id}" data-extra-amt="${extra}" style="margin-top:8px">Extra Returned</button>`).join('')}</div>`:''}
  <button class="orange" id="addBtn" style="width:100%;border-radius:15.5px;padding:12.5px;margin-top:9.5px">+ Add</button>
- <button class="green" id="tallyBtn" style="width:100%;border-radius:15.5px;padding:12.5px;margin-top:9.5px">Tally</button>
  ${(partial.length||plainPartial.length)?`<h3>Partial Payment</h3>${plainPartial.map(x=>`<div class="card"><div class="row"><b>${esc(x.name||'')}</b><b class="${plainCollected(x)>0||+x.paidNow>0?'part':'torecv'}">${fmt(plainNet(x))}</b></div><div class="grid" style="margin-top:8px"><button class="orange" data-plainpartial="${x.id}">+ Partial Payment</button><button class="green" data-plainfull="${x.id}">Full Payment ✓</button></div></div>`).join('')}${partial.map(p=>{const c=personCalc(p,month);return `<div class="card"><div class="row"><b>${esc(p.name)}</b><b class="${c.paid>0?'part':(p.kind==='pay'?'topay':'torecv')}">${fmt(c.balance)}</b></div><div class="grid" style="margin-top:8px"><button class="orange" data-partial="${p.id}">+ Partial Payment</button><button class="green" data-fullpay="${p.id}">Full Payment ✓</button></div></div>`;}).join('')}`:''}
  ${entries.length?`<h3>${esc(monthLabel())} entries</h3>${entries.map(x=>`<div class="card"><div class="row"><b>${esc(x.name||'')}</b><span><b class="${x.type==='income'?'recv':'topay'}">${x.type==='income'?'+':'−'}${fmt(x.amount)}</b> <button class="del" data-delentry="${x.id}">🗑</button></span></div>${x.manualAdd?'':`<div class="grid" style="margin-top:9.5px"><button class="orange" data-entrypartial="${x.id}">+ Partial Payment</button><button class="green" data-entryfull="${x.id}">Full Payment ✓</button></div>`}</div>`).join('')}`:''}`;}
 function shiftMonth(d){const a=month.split('-').map(Number);const dt=new Date(a[0],a[1]-1+d,1);
@@ -750,7 +727,6 @@ function bindHome(){bindHeader();
  $('prevM').onclick=()=>shiftMonth(-1);$('nextM').onclick=()=>shiftMonth(1);
  document.querySelectorAll('[data-breakdown]').forEach(el=>el.onclick=()=>openScreen({kind:'breakdown',which:el.dataset.breakdown}));
  $('addBtn').onclick=()=>openScreen({kind:'addentry'});
- $('tallyBtn').onclick=()=>openScreen({kind:'tally'});
  document.querySelectorAll('[data-partial]').forEach(b=>b.onclick=()=>openScreen({kind:'partial',id:b.dataset.partial}));
  document.querySelectorAll('[data-plainpartial]').forEach(b=>b.onclick=()=>openScreen({kind:'plainpartial',id:b.dataset.plainpartial}));
  document.querySelectorAll('[data-plainfull]').forEach(b=>b.onclick=()=>once(async()=>{const x=txs.find(t=>t.id===b.dataset.plainfull);
@@ -846,12 +822,14 @@ function txHtml(){const vis=visibleTxs();
  const present=[...new Set(vis.map(t=>t.category).filter(Boolean))];
  const catTotals=categoryTotals();
  return `${header()}<h2 style="font-size:20px;margin:3.5px 0">Transactions (${list.length})</h2>
+ <button class="green" id="tallyBtn" style="width:100%;border-radius:15.5px;padding:12.5px;margin:6px 0 9.5px">Tally</button>
  <div class="filters">${['all','income','expense'].map(f=>`<button class="${txFilter===f?'green':'ghost'}" data-f="${f}">${f[0].toUpperCase()+f.slice(1)}</button>`).join('')}</div>
  <div>${['all',...present].map(c=>`<button class="chipbtn ${txCat===c?'green':'ghost'}" data-c="${esc(c)}">${esc(c==='all'?'All Categories':c)}</button>`).join('')}</div>
  <div class="cattotals"><h3>Category Totals</h3><div class="listcard">${catTotals.map(c=>`<div class="listrow cattotalrow"><b>${esc(c.category)}</b><b class="${c.type==='income'?'recv':'topay'}">${c.type==='income'?'+':'−'}${fmt(c.total)}</b></div>`).join('')||'<div class="empty">No category total.</div>'}</div></div>
  ${list.map(t=>{const out=t.kind==='extraReturn'?(t.type==='income'):t.type==='expense';
   return `<div class="card"><div class="row"><b style="font-size:14px">${esc(t.name||'')}</b><b class="${out?'topay':'torecv'}" style="font-size:14.5px">${out?'−':'+'}${fmt(t.amount)}</b></div><div style="margin:6px 0">${t.category?`<span class="chip">${esc(t.category)}</span>`:''} <span class="muted">${esc(fmtDate(t.date))}</span></div><div class="row"><button class="editbtn" data-edittx="${t.id}">Edit ✏️</button><button class="delbtn" data-deltx2="${t.id}" style="padding:9.5px 16.5px">🗑</button></div></div>`;}).join('')||'<div class="card empty">No transaction yet.</div>'}`;}
 function bindTx(){bindHeader();
+ $('tallyBtn').onclick=()=>{tallyMonth=month;openScreen({kind:'tally'});};
  document.querySelectorAll('[data-f]').forEach(b=>b.onclick=()=>{txFilter=b.dataset.f;render();});
  document.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>{txCat=b.dataset.c;render();});
  document.querySelectorAll('[data-edittx]').forEach(b=>b.onclick=()=>openScreen({kind:'edittx',id:b.dataset.edittx}));
