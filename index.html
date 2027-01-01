@@ -110,7 +110,7 @@ const fmt=n=>'AED '+Number(n||0).toLocaleString('en-US',{minimumFractionDigits:0
 const today=()=>new Date().toISOString().slice(0,10);
 const monthOf=d=>String(d||today()).slice(0,7);
 let FB=null,auth=null,db=null,uid=null,unsubs=[],cats=[],persons=[],txs=[];
-let tab='home',month=monthOf(today()),screen=null,navStack=[],guardActive=false,txFilter='all',txCat='all',custSearch='',custCat='all',authResolved=false,seeded=false,autoDone=new Set(),busy=false;
+let tab='home',month=monthOf(today()),screen=null,navStack=[],guardActive=false,txFilter='all',txCat='all',custSearch='',custCat='all',authResolved=false,seeded=false,autoDone=new Set(),busy=false,monthPinned=false,autoLoaded={persons:false,txs:false,settings:false};
 async function once(fn){if(busy)return;busy=true;try{await fn();}finally{busy=false;}}
 const curMonth=()=>monthOf(today());
 const addMonths=(m,n)=>{const a=m.split('-').map(Number);const d=new Date(a[0],a[1]-1+n,1);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0');};
@@ -162,15 +162,15 @@ $('loginBtn').onclick=async()=>{loginError('');
  finally{$('loginBtn').disabled=false;$('loginStatus').textContent='';}};
 const col=n=>FB.collection(db,'users',uid,'apps','budget',n);
 const docRef=(n,id)=>FB.doc(db,'users',uid,'apps','budget',n,id);
-function subscribe(){unsubs.forEach(u=>u());unsubs=[];
+function subscribe(){unsubs.forEach(u=>u());unsubs=[];autoLoaded={persons:false,txs:false,settings:false};
  const onErr=e=>{screen={kind:'error',msg:'Data could not load: '+friendly(e)+' Check Firestore rules are Published.'};render();};
  unsubs.push(FB.onSnapshot(col('categories'),s=>{cats=s.docs.map(d=>({id:d.id,...d.data()}));seedCats();render();},onErr));
- unsubs.push(FB.onSnapshot(col('persons'),s=>{persons=s.docs.map(d=>({id:d.id,...d.data()}));render();},onErr));
- unsubs.push(FB.onSnapshot(col('settings'),s=>{autoDone=new Set(s.docs.map(d=>d.id));},onErr));
+ unsubs.push(FB.onSnapshot(col('persons'),s=>{persons=s.docs.map(d=>({id:d.id,...d.data()}));autoLoaded.persons=true;render();ensureMonthlyAuto();},onErr));
+ unsubs.push(FB.onSnapshot(col('settings'),s=>{autoDone=new Set(s.docs.map(d=>d.id));autoLoaded.settings=true;ensureMonthlyAuto();},onErr));
  unsubs.push(FB.onSnapshot(col('transactions'),s=>{const seen=new Set();txs=s.docs.map(d=>({id:d.id,...d.data()}))
   .filter(t=>!(t.autoKey&&monthOf(t.date)>curMonth()))
   .filter(t=>{if(!t.autoKey)return true;if(seen.has(t.autoKey))return false;seen.add(t.autoKey);return true;})
-  .sort((a,b)=>String(b.date).localeCompare(String(a.date))||((b.ts||0)-(a.ts||0)));render();},onErr));
+  .sort((a,b)=>String(b.date).localeCompare(String(a.date))||((b.ts||0)-(a.ts||0)));autoLoaded.txs=true;render();ensureMonthlyAuto();},onErr));
  render();}
 async function seedCats(){if(seeded||cats.length)return;seeded=true;
  try{await FB.addDoc(col('categories'),{name:'Internet Collection',type:'income'});
@@ -206,20 +206,27 @@ function totals(){const upto=t=>monthOf(t.date)<=month;
   if(t.kind==='payment')cash+=t.type==='income'?+t.amount:-t.amount;
   if(t.kind==='extraReturn')cash+=t.type==='income'?-t.amount:+t.amount;});
  return{totalIncome,totalExpense,cash,toReceive,toPay,extras};}
-const autoEnsuring=new Set();
+const autoEnsuring=new Set(),autoTried=new Map();
 async function ensureMonthlyAuto(){
- // Fill every month after the start month, up to the viewed month but
- // never a future month. Deterministic doc id + in-flight guard + done
- // markers: one auto entry per customer per month, never twice, and a
- // deleted auto entry does not come back.
- const target=month<curMonth()?month:curMonth();
+ // Fill every month after the start month, up to the CURRENT month --
+ // never a future month, and regardless of which month/tab is being
+ // viewed (app left open over month-end, or sitting on Customers,
+ // must not block the new month's entry). Waits until persons,
+ // transactions and settings have all loaded once, so a deleted
+ // auto entry (settings marker) is never resurrected and existing
+ // entries are seen before writing. Deterministic doc id + in-flight
+ // guard + done markers: one auto entry per customer per month.
+ if(!uid||!FB||!autoLoaded.persons||!autoLoaded.txs||!autoLoaded.settings)return;
+ const target=curMonth();
  for(const p of persons){
   if(!p.monthlyAuto||p.autoActive===false||!(+p.monthlyAmount>0))continue;
   const start=p.autoStartMonth||monthOf(p.date);
+  if(!/^\d{4}-\d{2}$/.test(start))continue;
   for(let m=addMonths(start,1);m<=target;m=addMonths(m,1)){
    const key=p.id+'_'+m;
    if(autoEnsuring.has(key)||autoDone.has('auto_'+key)||txs.some(t=>t.autoKey===key))continue;
-   autoEnsuring.add(key);
+   if(Date.now()-(autoTried.get(key)||0)<60000)continue;
+   autoEnsuring.add(key);autoTried.set(key,Date.now());
    try{await FB.setDoc(docRef('transactions','auto_'+key),{personId:p.id,name:p.name,amount:+p.monthlyAmount,type:p.kind==='pay'?'expense':'income',category:p.category||'',date:m+'-01',kind:'entry',autoKey:key,note:'Monthly Auto',ts:Date.now()});}
    catch(e){}finally{autoEnsuring.delete(key);}}}}
 async function deleteTx(t){if(t.autoKey){autoDone.add('auto_'+t.autoKey);try{await FB.setDoc(docRef('settings','auto_'+t.autoKey),{done:true});}catch(e){}}
@@ -230,7 +237,7 @@ function nav(){const items=[['home','Dashboard'],['people','Customers'],['transa
 function header(){return `<div class="monthbar"><button id="prevM">‹</button><h2>${esc(monthLabel())}</h2><button id="nextM">›</button></div>`;}
 function bindHeader(){const b=$('signOut');if(b)b.onclick=()=>FB.signOut(auth);
  const pv=$('prevM'),nx=$('nextM');if(pv)pv.onclick=()=>shiftMonth(-1);if(nx)nx.onclick=()=>shiftMonth(1);}
-function render(){nav();$('nav').style.display=screen?'none':'flex';const v=$('mainView');if(screen){renderScreen(v);return;}
+function render(){if(!monthPinned&&month!==curMonth())month=curMonth();ensureMonthlyAuto();nav();$('nav').style.display=screen?'none':'flex';const v=$('mainView');if(screen){renderScreen(v);return;}
  const wasSearch=document.activeElement&&document.activeElement.id==='custSearch',caret=wasSearch?document.activeElement.selectionStart:null;
  if(tab==='home'){v.innerHTML=homeHtml();bindHome();}
  else if(tab==='people'){v.innerHTML=peopleHtml();bindPeople();}
@@ -254,8 +261,8 @@ function homeHtml(){const t=totals();
  ${partial.length?`<h3>Partial Payment</h3>${partial.map(p=>{const c=personCalc(p,month);return `<div class="card"><div class="row"><b>${esc(p.name)}</b><b class="${c.paid>0?'part':(p.kind==='pay'?'topay':'torecv')}">${fmt(c.balance)}</b></div><div class="grid" style="margin-top:8px"><button class="orange" data-partial="${p.id}">+ Partial Payment</button><button class="green" data-fullpay="${p.id}">Full Payment ✓</button></div></div>`;}).join('')}`:''}
  ${entries.length?`<h3>${esc(monthLabel())} entries</h3>${entries.map(x=>`<div class="card"><div class="row"><b>${esc(x.name||'')}</b><span><b class="${x.type==='income'?'recv':'topay'}">${x.type==='income'?'+':'−'}${fmt(x.amount)}</b> <button class="del" data-delentry="${x.id}">🗑</button></span></div>${x.manualAdd?'':`<div class="grid" style="margin-top:9.5px"><button class="orange" data-entrypartial="${x.id}">+ Partial Payment</button><button class="green" data-entryfull="${x.id}">Full Payment ✓</button></div>`}</div>`).join('')}`:''}`;}
 function shiftMonth(d){const a=month.split('-').map(Number);const dt=new Date(a[0],a[1]-1+d,1);
- month=dt.getFullYear()+'-'+String(dt.getMonth()+1).padStart(2,'0');ensureMonthlyAuto();render();}
-function bindHome(){bindHeader();ensureMonthlyAuto();
+ month=dt.getFullYear()+'-'+String(dt.getMonth()+1).padStart(2,'0');monthPinned=month!==curMonth();render();}
+function bindHome(){bindHeader();
  $('prevM').onclick=()=>shiftMonth(-1);$('nextM').onclick=()=>shiftMonth(1);
  $('addBtn').onclick=()=>openScreen({kind:'addentry'});
  document.querySelectorAll('[data-partial]').forEach(b=>b.onclick=()=>openScreen({kind:'partial',id:b.dataset.partial}));
