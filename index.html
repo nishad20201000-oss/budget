@@ -195,9 +195,9 @@ function personCalc(p,asOf){const mine=pTxs(p.id).filter(t=>!asOf||monthOf(t.dat
 // that arose (or grew) in that month: extra held at month end minus
 // extra already held at the previous month end, never below 0.
 // December view still shows December extra; the person's Profile and
-// Customers status keep the full extra still held (returnable there),
-// and Cash in hand keeps the actual cash received. If a January entry
-// uses up December extra, January simply shows the remaining balance
+// Customers status keep the full extra still held (returnable there).
+// Cash in hand follows its own incomplete-balance rule below.
+// If a January entry uses up December extra, January simply shows the remaining balance
 // to receive (or nothing), with no extra row.
 function extraInMonth(p,m){return Math.max(0,personCalc(p,m).extra-personCalc(p,addMonths(m,-1)).extra);}
 // Dashboard totals are month-scoped, not cumulative. A completed
@@ -210,8 +210,8 @@ function extraInMonth(p,m){return Math.max(0,personCalc(p,m).extra-personCalc(p,
 // carries 4000, never the full 5000 or the paid 1000). Extra already
 // held from an earlier month offsets this month's new entries, so a
 // prepaid entry is not counted again either; only extra that arose
-// this month is added. Cash in hand below stays cumulative on
-// purpose: it is the actual cash still in hand, not a month total.
+// this month is added. Cash in hand below follows the same
+// completed/incomplete idea for actual cash movements.
 function enteredInMonth(p,m){const prev=personCalc(p,addMonths(m,-1));
  const entries=pTxs(p.id).filter(t=>t.kind==='entry'&&monthOf(t.date)===m)
   .reduce((sum,t)=>sum+ +t.amount,0);
@@ -240,19 +240,74 @@ function plainExtraInMonth(t,m){return monthOf(t.date)===m?Math.max(-plainNet(t)
 // Once completed/Full Paid the row leaves To Pay and Hold has no
 // effect; turning it OFF restores the amount at once.
 function holdActive(o,m){return !!(o&&o.toPayHold&&(!o.toPayHoldMonth||o.toPayHoldMonth<=(m||month)));}
-// Cash in hand is cumulative: actual cash received minus actual cash
-// paid, up to the viewed month. One signed delta per transaction is
-// the single source for BOTH the Dashboard Cash figure and its
-// breakdown rows, so the listed rows always add up to that figure:
-// a plain (+ Add) entry counts only its Received/Paid now part, a
-// customer payment (partial or full) counts in full, and an extra
-// return moves cash back the other way. Entries themselves (amount
-// still to receive/pay, Monthly Auto, AED 0) move no cash.
+// Cash in hand: actual cash received minus actual cash paid, with
+// the same completed/incomplete rule as the other totals. Cash
+// movements dated in the viewed month always show/count in that
+// month (even if they complete a balance then). An earlier-month
+// movement shows/counts again in the viewed month ONLY for the part
+// tied to a balance still incomplete at the end of the viewed
+// month: December 5000 paid 1000 (4000 still remaining) shows the
+// 1000 in January; December fully paid shows nothing in January,
+// even if a new January Monthly Auto entry makes that customer
+// incomplete again. Customer payments are allocated FIFO to that
+// customer's entries (oldest entry first), so one payment can split:
+// only its part allocated to a still-incomplete entry (or to extra
+// still held) carries into a later month, the part that completed
+// an older entry does not. Extra still held is incomplete, so its
+// net cash part carries until it is returned or used by a later
+// entry; extra returns are netted against the payment lots they
+// cancel for earlier months (a return dated in the viewed month
+// itself always shows in full). A plain (+ Add) entry carries its
+// Received/Paid now part while amount-paidNow is still remaining;
+// once completed it drops out next month, and only the overpaid
+// extra part carries while that extra is still held. Entries
+// themselves (amount still to receive/pay, Monthly Auto, AED 0)
+// move no cash. cashMovements() is the single source for BOTH the
+// Dashboard Cash figure and its breakdown rows, so the listed rows
+// always add up to that figure, even when it is negative.
 function cashDelta(t){
  if(t.kind==='entry'&&!t.personId&&+t.paidNow)return t.type==='income'?+t.paidNow:-t.paidNow;
  if(t.kind==='payment')return t.type==='income'?+t.amount:-t.amount;
  if(t.kind==='extraReturn')return t.type==='income'?-t.amount:+t.amount;
  return 0;}
+function cashMovements(m){const out=[],asc=(a,b)=>String(a.date).localeCompare(String(b.date))||((a.ts||0)-(b.ts||0))||String(a.id||'').localeCompare(String(b.id||''));
+ const push=(t,mag)=>{const d=cashDelta(t);if(d&&mag>0)out.push({t,amount:(d<0?-1:1)*Math.min(mag,Math.abs(d))});};
+ const known=new Set(persons.map(p=>p.id));
+ txs.filter(t=>monthOf(t.date)<=m).forEach(t=>{
+  if(t.kind==='entry'&&!t.personId){const paid=Math.abs(+t.paidNow||0);if(!paid)return;
+   if(monthOf(t.date)===m)push(t,paid);
+   else{const amt=Math.max(+t.amount||0,0),left=amt-paid;
+    if(left>0)push(t,paid);else if(left<0)push(t,-left);}}
+  else if((t.kind==='payment'||t.kind==='extraReturn')&&!known.has(t.personId))push(t,Math.abs(cashDelta(t)));});
+ persons.forEach(p=>{const mine=pTxs(p.id).filter(t=>monthOf(t.date)<=m);
+  const entries=mine.filter(t=>t.kind==='entry').sort(asc);
+  const pays=mine.filter(t=>t.kind==='payment').sort(asc);
+  const rets=mine.filter(t=>t.kind==='extraReturn').sort(asc);
+  const owed=entries.reduce((sum,t)=>sum+Math.max(+t.amount||0,0),0);
+  const gross=pays.reduce((sum,t)=>sum+Math.abs(+t.amount||0),0);
+  const returned=rets.reduce((sum,t)=>sum+Math.abs(+t.amount||0),0);
+  const net=gross-returned;
+  // FIFO buckets for the net paid amount: each entry's allocated
+  // part (incomplete while a remainder is left, complete when the
+  // allocation covers it), then extra still held as the last bucket.
+  const buckets=[];let left=Math.max(net,0);
+  entries.forEach(t=>{const amt=Math.max(+t.amount||0,0),alloc=Math.min(amt,left);left-=alloc;
+   if(alloc>0)buckets.push({left:alloc,carry:amt-alloc>1e-9});});
+  if(net>owed)buckets.push({left:net-owed,carry:true});
+  let bi=0;
+  pays.forEach(t=>{let mag=Math.abs(+t.amount||0),carry=0;
+   while(mag>0&&bi<buckets.length){const take=Math.min(mag,buckets[bi].left);
+    if(buckets[bi].carry)carry+=take;buckets[bi].left-=take;mag-=take;
+    if(buckets[bi].left<=1e-9)bi++;}
+   push(t,monthOf(t.date)===m?Math.abs(+t.amount||0):carry);});
+  // Earlier extra returns are already netted out of the payment
+  // lots above, so they are not listed again; only a return larger
+  // than all payments (unmatched cash) carries its excess part.
+  let excess=Math.max(returned-gross,0);
+  rets.forEach(t=>{const mag=Math.abs(+t.amount||0);
+   if(monthOf(t.date)===m)push(t,mag);
+   else if(excess>0){const take=Math.min(mag,excess);excess-=take;push(t,take);}});});
+ return out;}
 function totals(){const upto=t=>monthOf(t.date)<=month;
  const plain=type=>txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===type&&upto(t));
  const sum=(list,fn)=>list.reduce((s,t)=>s+fn(t),0);
@@ -272,8 +327,9 @@ function totals(){const upto=t=>monthOf(t.date)<=month;
   else{totalIncome+=entered;toReceive+=Math.max(c.balance,0);toPay+=extra;
    if(holdActive(p))addHold(extra);}
   if(extra>0)extras.push({p,extra});});
- // Cash = only cash actually received minus cash actually paid, carried in.
- const cash=txs.filter(upto).reduce((sum,t)=>sum+cashDelta(t),0);
+ // Cash = this month's actual cash plus earlier cash tied to a
+ // balance still incomplete (see cashMovements).
+ const cash=cashMovements(month).reduce((sum,x)=>sum+x.amount,0);
  return{totalIncome,totalExpense,cash,toReceive,toPay:Math.max(0,toPay-toPayHold),toPayGross:toPay,toPayHold,toPayHoldCount,extras};}
 // Breakdown behind each Dashboard total, for the month being viewed.
 // Rows are built with exactly the same month-scoped rules totals()
@@ -290,13 +346,14 @@ function breakdownRows(kind){const rows=[];const upto=t=>monthOf(t.date)<=month;
  const row=(name,category,amount,date,hold,ts)=>rows.push({name:name||'',category:category||'No Category',amount:+amount||0,date:date||'',hold:hold||null,ts:ts||0});
  const latestDate=(list,fallback)=>list.map(t=>t.date).filter(Boolean).sort().pop()||fallback||'';
  if(kind==='cash'){
-  // Every actual cash movement up to the viewed month (not only this
-  // month), newest first, signed + received / - paid. Same cashDelta
-  // totals() sums, so rows add up to Dashboard Cash exactly, even
-  // when it is negative. Unpaid balances and AED 0 entries: no row.
-  txs.filter(upto).forEach(t=>{const d=cashDelta(t);if(!d)return;
+  // This month's cash movements plus earlier movements tied to a
+  // balance still incomplete, newest first, signed + received /
+  // - paid. Same cashMovements() totals() sums, so rows add up to
+  // Dashboard Cash exactly. Completed earlier cash, unpaid
+  // balances and AED 0 entries: no row.
+  cashMovements(month).forEach(({t,amount})=>{
    const p=t.personId?persons.find(x=>x.id===t.personId):null;
-   row(t.name||(p&&p.name),t.category||(p&&p.category),d,t.date,null,t.ts);});}
+   row(t.name||(p&&p.name),t.category||(p&&p.category),amount,t.date,null,t.ts);});}
  else
  if(kind==='totalIncome'||kind==='totalExpense'){const type=kind==='totalIncome'?'income':'expense';
   txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===type&&upto(t)).forEach(t=>{
