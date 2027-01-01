@@ -16,7 +16,7 @@ h1{font-size:22px;margin:4.5px 0}h2{font-size:16.5px}h3{margin:15.5px 0 8px;font
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:9.5px}.big{font-size:15.5px;font-weight:900;margin-top:4.5px;word-break:break-word}
 .cash{background:var(--cashbg);color:var(--cashtext);padding:15.5px;border-radius:18.5px}
 .cash .lbl{font-size:12.5px;font-weight:600}.cash .big{font-size:28px}
-.stat .lbl{font-weight:600;color:var(--muted)}.recvcard{background:var(--lightgreen)}.paycard{background:var(--redbg)}
+.stat{cursor:pointer}.stat .lbl{font-weight:600;color:var(--muted)}.recvcard{background:var(--lightgreen)}.paycard{background:var(--redbg)}
 .green{background:var(--accent);color:var(--onaccent)}.redb{background:var(--red);color:var(--onred)}.orange{background:var(--orange);color:var(--onorange)}
 .ghost{background:var(--card);color:var(--muted)}
 .muted{color:var(--muted)}.row{display:flex;justify-content:space-between;align-items:center;gap:8px}
@@ -210,6 +210,41 @@ function totals(){const upto=t=>monthOf(t.date)<=month;
   if(t.kind==='payment')cash+=t.type==='income'?+t.amount:-t.amount;
   if(t.kind==='extraReturn')cash+=t.type==='income'?-t.amount:+t.amount;});
  return{totalIncome,totalExpense,cash,toReceive,toPay,extras};}
+// Breakdown behind each Dashboard total, for the month being viewed.
+// Rows are built with exactly the same rules totals() uses, so the
+// listed amounts always add up to the Dashboard figure:
+// Total Income/Expense = plain entries up to this month + each
+// customer's entered total (entry amounts, plus any extra still held
+// when they paid more than they owed). To receive/pay = plain entries
+// still unsettled + customer balances still open + extra held for the
+// other side. Zero Monthly Auto entries are listed at AED 0.
+function breakdownRows(kind){const rows=[];const upto=t=>monthOf(t.date)<=month;
+ const row=(name,category,amount,date)=>rows.push({name:name||'',category:category||'No Category',amount:+amount||0,date:date||''});
+ const latestDate=(list,fallback)=>list.map(t=>t.date).filter(Boolean).sort().pop()||fallback||'';
+ if(kind==='totalIncome'||kind==='totalExpense'){const type=kind==='totalIncome'?'income':'expense';
+  txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===type&&upto(t))
+   .forEach(t=>row(t.name,t.category,t.amount,t.date));
+  persons.filter(p=>monthOf(p.date)<=month&&(kind==='totalIncome'?p.kind!=='pay':p.kind==='pay')).forEach(p=>{
+   const mine=pTxs(p.id).filter(upto),c=personCalc(p,month);
+   mine.filter(t=>t.kind==='entry').forEach(t=>row(t.name||p.name,t.category||p.category,t.amount,t.date));
+   if(c.paid>c.owed)row(p.name,p.category,c.paid-c.owed,latestDate(mine.filter(t=>t.kind==='payment'),p.date));});}
+ else{const recv=kind==='toReceive';
+  txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===(recv?'income':'expense')&&upto(t)).forEach(t=>{
+   const net=+t.amount-(+t.paidNow||0);if(net!==0)row(t.name,t.category,net,t.date);});
+  persons.filter(p=>monthOf(p.date)<=month).forEach(p=>{const c=personCalc(p,month);
+   const mine=pTxs(p.id).filter(upto),date=latestDate(mine,p.date);
+   if(recv){if(p.kind!=='pay'&&c.balance>0)row(p.name,p.category,c.balance,date);
+    if(p.kind==='pay'&&c.extra>0)row(p.name,p.category,c.extra,date);}
+   else{if(p.kind==='pay'&&c.balance>0)row(p.name,p.category,c.balance,date);
+    if(p.kind!=='pay'&&c.extra>0)row(p.name,p.category,c.extra,date);}});}
+ return rows.sort((a,b)=>String(b.date).localeCompare(String(a.date))||String(a.name).localeCompare(String(b.name)));}
+function breakdownHtml(kind){const t=totals();
+ const meta={totalIncome:['Total Income',t.totalIncome,'recv','+'],totalExpense:['Total Expense',t.totalExpense,'topay','−'],
+  toReceive:['To receive',t.toReceive,'torecv','+'],toPay:['To pay',t.toPay,'topay','−']}[kind];
+ const rows=breakdownRows(kind);
+ return `${backBtn()}<div class="hero"><div class="lbl">${meta[0]} · ${esc(monthLabel())}</div><div class="big ${meta[2]}">${fmt(meta[1])}</div></div>
+ ${rows.map(r=>`<div class="card"><div class="row"><b style="font-size:14px">${esc(r.name)}</b><b class="${meta[2]}" style="font-size:14.5px">${meta[3]}${fmt(r.amount)}</b></div><div style="margin-top:6px"><span class="chip">${esc(r.category)}</span> <span class="muted">${esc(fmtDate(r.date))}</span></div></div>`).join('')||'<div class="card empty">No entry.</div>'}`;}
+
 const autoEnsuring=new Set(),autoTried=new Map();let autoGateSince=0,autoRetryTimer=null;
 // Normalise a month from any stored shape: 'YYYY-MM', 'YYYY-MM-DD',
 // Firestore Timestamp ({seconds} / toDate()), epoch ms, or Date.
@@ -416,10 +451,10 @@ function homeHtml(){const t=totals();
  return `${header()}
  <div class="card cash"><div class="lbl">Cash in hand</div><div class="big">${fmt(t.cash)}</div></div>
  <div class="grid">
- <div class="card stat"><div class="lbl">Total Income</div><div class="big recv">${fmt(t.totalIncome)}</div></div>
- <div class="card stat"><div class="lbl">Total Expense</div><div class="big topay">${fmt(t.totalExpense)}</div></div>
- <div class="card stat recvcard"><div class="lbl">To receive ›</div><div class="big torecv">${fmt(t.toReceive)}</div></div>
- <div class="card stat paycard"><div class="lbl">To pay ›</div><div class="big topay">${fmt(t.toPay)}</div></div></div>
+ <div class="card stat" data-breakdown="totalIncome"><div class="lbl">Total Income ›</div><div class="big recv">${fmt(t.totalIncome)}</div></div>
+ <div class="card stat" data-breakdown="totalExpense"><div class="lbl">Total Expense ›</div><div class="big topay">${fmt(t.totalExpense)}</div></div>
+ <div class="card stat recvcard" data-breakdown="toReceive"><div class="lbl">To receive ›</div><div class="big torecv">${fmt(t.toReceive)}</div></div>
+ <div class="card stat paycard" data-breakdown="toPay"><div class="lbl">To pay ›</div><div class="big topay">${fmt(t.toPay)}</div></div></div>
  ${t.extras.length?`<div class="redbox"><h3 style="margin-top:0">Extra</h3>${t.extras.map(({p,extra})=>`<div class="row"><b>${esc(p.name)}</b><b class="topay">${fmt(extra)}</b></div><button class="redb" data-extra="${p.id}" style="margin-top:8px">Extra Returned</button>`).join('')}</div>`:''}
  <button class="orange" id="addBtn" style="width:100%;border-radius:15.5px;padding:12.5px;margin-top:9.5px">+ Add</button>
  ${partial.length?`<h3>Partial Payment</h3>${partial.map(p=>{const c=personCalc(p,month);return `<div class="card"><div class="row"><b>${esc(p.name)}</b><b class="${c.paid>0?'part':(p.kind==='pay'?'topay':'torecv')}">${fmt(c.balance)}</b></div><div class="grid" style="margin-top:8px"><button class="orange" data-partial="${p.id}">+ Partial Payment</button><button class="green" data-fullpay="${p.id}">Full Payment ✓</button></div></div>`;}).join('')}`:''}
@@ -428,6 +463,7 @@ function shiftMonth(d){const a=month.split('-').map(Number);const dt=new Date(a[
  month=dt.getFullYear()+'-'+String(dt.getMonth()+1).padStart(2,'0');monthPinned=month!==curMonth();render();}
 function bindHome(){bindHeader();
  $('prevM').onclick=()=>shiftMonth(-1);$('nextM').onclick=()=>shiftMonth(1);
+ document.querySelectorAll('[data-breakdown]').forEach(el=>el.onclick=()=>openScreen({kind:'breakdown',which:el.dataset.breakdown}));
  $('addBtn').onclick=()=>openScreen({kind:'addentry'});
  document.querySelectorAll('[data-partial]').forEach(b=>b.onclick=()=>openScreen({kind:'partial',id:b.dataset.partial}));
  document.querySelectorAll('[data-fullpay]').forEach(b=>b.onclick=()=>once(async()=>{const p=persons.find(x=>x.id===b.dataset.fullpay),c=personCalc(p);
@@ -538,7 +574,8 @@ function bindCats(){bindHeader();
 function catOptions(type,sel){return cats.filter(c=>c.type===type).map(c=>`<option ${c.name===sel?'selected':''}>${esc(c.name)}</option>`).join('');}
 function backBtn(){return `<button class="backbtn" id="back">‹ Back</button>`;}
 function renderScreen(v){const s=screen;
- if(s.kind==='error'){v.innerHTML=`${backBtn()}<div class="err">${esc(s.msg)}</div>`;}
+ if(s.kind==='breakdown'){v.innerHTML=breakdownHtml(s.which);}
+ else if(s.kind==='error'){v.innerHTML=`${backBtn()}<div class="err">${esc(s.msg)}</div>`;}
  else if(s.kind==='entry'){v.innerHTML=`${backBtn()}<div class="formcard"><h2>${s.type==='income'?'+ Add Income':'+ Add Expense'}</h2>
   <label>Entry Name</label><input id="fName" placeholder="${s.type==='income'?'Person name / Collection name':'Person name / Expense name'}"><label>Amount (AED)</label><input id="fAmt" type="number" min="0" step="0.01" placeholder="5000">
   <label>Category</label><select id="fCat">${catOptions(s.type)}</select>
