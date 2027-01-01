@@ -245,6 +245,10 @@ function autoIsOn(p){return !!(p&&p.monthlyAuto&&p.autoActive!==false);}
 function autoAmount(p){
  const v=[p.monthlyAmount,p.autoAmount,p.monthlyAmt].find(x=>x!=null&&x!=='');
  return Math.abs(parseFloat(String(v??'').replace(/[^0-9.\-]/g,''))||0);}
+// An explicitly stored 0 is a real Monthly Auto amount (Room/Home:
+// AED 0 entry every month, amount entered later by editing that
+// entry), not a missing amount to replace with the owed total.
+function hasAutoAmount(p){return [p.monthlyAmount,p.autoAmount,p.monthlyAmt].some(x=>x!=null&&x!=='');}
 // Deterministic ids must be a single Firestore path segment. A person
 // id containing '/' would turn 'auto_<id>_<month>' into a nested path:
 // setDoc would "succeed" in a subcollection the app never reads, so the
@@ -304,7 +308,7 @@ async function writeAuto(key,data){
   try{await timed(FB.addDoc(col('transactions'),data),10000);return true;}
   catch(e2){console.warn('Budget Monthly Auto write failed again, will retry',key,e2&&e2.code);return false;}}}
 async function ensureMonthlyAuto(){
- // Every Monthly Auto ON customer with amount > 0 gets exactly one
+ // Every Monthly Auto ON customer (amount 0 included) gets exactly one
  // entry for the CURRENT month -- even with zero previous entries and
  // even if autoStartMonth/date is stamped this month, next month,
  // missing or in an odd format. The only skip: genuinely created this
@@ -325,12 +329,12 @@ async function ensureMonthlyAuto(){
  const target=curMonth(),jobs=[];
  for(const p of persons){
   if(!autoIsOn(p))continue;
-  const amt=autoAmount(p);if(!(amt>0))continue;
+  const amt=autoAmount(p); // 0 is valid: AED 0 entry, totals unchanged
   const mine=txs.filter(t=>t.personId===p.id);
   const priorTx=mine.some(t=>{const m=normMonth(t.date);return m&&m<target;});
   const created=normMonth(p.date)||normMonth(p.createdAt)||normMonth(p.created)||normMonth(p.ts);
   const start=normMonth(p.autoStartMonth)||created;
-  const initialThisMonth=mine.some(t=>t.kind==='entry'&&!t.autoKey&&normMonth(t.date)===target&&(+t.amount>0));
+  const initialThisMonth=mine.some(t=>t.kind==='entry'&&!t.autoKey&&normMonth(t.date)===target&&(+t.amount>0||amt===0));
   // Real creation time beats the editable Date field: a customer added
   // in December with the Date set to January (or edited in January)
   // is NOT new in January. Any timestamp evidence from before this
@@ -443,7 +447,7 @@ function custFiltered(shown){const q=custSearch.trim().toLowerCase();
 function custListHtml(shown){const list=custFiltered(shown);
  if(!shown.length)return '<div class="card empty">No customer yet.</div>';
  if(!list.length)return '<div class="card empty">No customer found.</div>';
- return list.map(p=>{const c=personCalc(p);return `<div class="card" data-open="${p.id}"><div class="row"><b style="font-size:14px">${esc(p.name)}</b>${statusChip(p,c)}</div>${p.category?`<span class="chip">${esc(p.category)}</span>`:''}${autoAmount(p)>0?`<div class="row" style="margin-top:8px"><span><b>Monthly Auto ${fmt(autoAmount(p))}</b></span><label class="toggle"><input type="checkbox" data-auto="${p.id}" ${autoIsOn(p)?'checked':''}><span class="track"></span></label></div>`:''}</div>`;}).join('');}
+ return list.map(p=>{const c=personCalc(p);return `<div class="card" data-open="${p.id}"><div class="row"><b style="font-size:14px">${esc(p.name)}</b>${statusChip(p,c)}</div>${p.category?`<span class="chip">${esc(p.category)}</span>`:''}${(autoAmount(p)>0||p.monthlyAuto)?`<div class="row" style="margin-top:8px"><span><b>Monthly Auto ${fmt(autoAmount(p))}</b></span><label class="toggle"><input type="checkbox" data-auto="${p.id}" ${autoIsOn(p)?'checked':''}><span class="track"></span></label></div>`:''}</div>`;}).join('');}
 function peopleHtml(){const shown=custShown();
  const present=[...new Set(shown.map(p=>p.category).filter(Boolean))];
  if(custCat!=='all'&&!present.includes(custCat))custCat='all';
@@ -458,9 +462,9 @@ async function toggleAuto(p,on){if(!p)return;
   // customer looks new this month. Local fields are updated too, so
   // ensureMonthlyAuto does not have to wait for the snapshot.
   await clearAutoDeleted(p.id+'_'+target);
-  await FB.updateDoc(docRef('persons',p.id),{monthlyAuto:true,autoActive:true,monthlyAmount:autoAmount(p)||personCalc(p).owed,autoStartMonth:start,autoForceMonth:target});
+  await FB.updateDoc(docRef('persons',p.id),{monthlyAuto:true,autoActive:true,monthlyAmount:hasAutoAmount(p)?autoAmount(p):personCalc(p).owed,autoStartMonth:start,autoForceMonth:target});
   p.monthlyAuto=true;p.autoActive=true;p.autoStartMonth=start;p.autoForceMonth=target;
-  if(!autoAmount(p))p.monthlyAmount=personCalc(p).owed;
+  if(!hasAutoAmount(p))p.monthlyAmount=personCalc(p).owed;
   ensureMonthlyAuto();setTimeout(ensureMonthlyAuto,800);}
  else{p.autoActive=false;p.autoForceMonth='';
   await FB.updateDoc(docRef('persons',p.id),{monthlyAuto:true,autoActive:false,autoForceMonth:''});}}
@@ -608,7 +612,7 @@ function renderScreen(v){const s=screen;
      autoActive:$('fAuto').checked,
      autoStartMonth:$('fAuto').checked?(turningOn?addMonths(curMonth(),-1):(normMonth(p.autoStartMonth)||addMonths(curMonth(),-1))):'',
      autoForceMonth:$('fAuto').checked?(turningOn?curMonth():(p.autoForceMonth||'')):'',
-     monthlyAmount:autoAmount(p)||amt,note:$('fNote').value};
+     monthlyAmount:hasAutoAmount(p)?autoAmount(p):amt,note:$('fNote').value};
     await FB.updateDoc(docRef('persons',p.id),data);
     const diff=amt-personCalc(p).owed;
     if(diff!==0)await FB.addDoc(col('transactions'),{personId:p.id,name,amount:diff,type:effKind==='pay'?'expense':'income',category:data.category,date,kind:'entry',note:'Edit',ts:Date.now()});
