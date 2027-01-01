@@ -14,7 +14,7 @@ label{font-weight:600;color:var(--muted);font-size:11.5px}.wrap{max-width:458px;
 h1{font-size:22px;margin:4.5px 0}h2{font-size:16.5px}h3{margin:15.5px 0 8px;font-size:14.5px}
 .card{background:var(--card);border-radius:16.5px;padding:12.5px;margin:9.5px 0;box-shadow:var(--shadow)}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:9.5px}.big{font-size:15.5px;font-weight:900;margin-top:4.5px;word-break:break-word}
-.cash{background:var(--cashbg);color:var(--cashtext);padding:15.5px;border-radius:18.5px}
+.cash{background:var(--cashbg);color:var(--cashtext);padding:15.5px;border-radius:18.5px;cursor:pointer}
 .cash .lbl{font-size:12.5px;font-weight:600}.cash .big{font-size:28px}
 .stat{cursor:pointer}.stat .lbl{font-weight:600;color:var(--muted)}.recvcard{background:var(--lightgreen)}.paycard{background:var(--redbg)}
 .green{background:var(--accent);color:var(--onaccent)}.redb{background:var(--red);color:var(--onred)}.orange{background:var(--orange);color:var(--onorange)}
@@ -240,6 +240,19 @@ function plainExtraInMonth(t,m){return monthOf(t.date)===m?Math.max(-plainNet(t)
 // Once completed/Full Paid the row leaves To Pay and Hold has no
 // effect; turning it OFF restores the amount at once.
 function holdActive(o,m){return !!(o&&o.toPayHold&&(!o.toPayHoldMonth||o.toPayHoldMonth<=(m||month)));}
+// Cash in hand is cumulative: actual cash received minus actual cash
+// paid, up to the viewed month. One signed delta per transaction is
+// the single source for BOTH the Dashboard Cash figure and its
+// breakdown rows, so the listed rows always add up to that figure:
+// a plain (+ Add) entry counts only its Received/Paid now part, a
+// customer payment (partial or full) counts in full, and an extra
+// return moves cash back the other way. Entries themselves (amount
+// still to receive/pay, Monthly Auto, AED 0) move no cash.
+function cashDelta(t){
+ if(t.kind==='entry'&&!t.personId&&+t.paidNow)return t.type==='income'?+t.paidNow:-t.paidNow;
+ if(t.kind==='payment')return t.type==='income'?+t.amount:-t.amount;
+ if(t.kind==='extraReturn')return t.type==='income'?-t.amount:+t.amount;
+ return 0;}
 function totals(){const upto=t=>monthOf(t.date)<=month;
  const plain=type=>txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===type&&upto(t));
  const sum=(list,fn)=>list.reduce((s,t)=>s+fn(t),0);
@@ -260,10 +273,7 @@ function totals(){const upto=t=>monthOf(t.date)<=month;
    if(holdActive(p))addHold(extra);}
   if(extra>0)extras.push({p,extra});});
  // Cash = only cash actually received minus cash actually paid, carried in.
- let cash=0;txs.filter(upto).forEach(t=>{
-  if(t.kind==='entry'&&!t.personId&&+t.paidNow)cash+=t.type==='income'?+t.paidNow:-t.paidNow;
-  if(t.kind==='payment')cash+=t.type==='income'?+t.amount:-t.amount;
-  if(t.kind==='extraReturn')cash+=t.type==='income'?-t.amount:+t.amount;});
+ const cash=txs.filter(upto).reduce((sum,t)=>sum+cashDelta(t),0);
  return{totalIncome,totalExpense,cash,toReceive,toPay:Math.max(0,toPay-toPayHold),toPayGross:toPay,toPayHold,toPayHoldCount,extras};}
 // Breakdown behind each Dashboard total, for the month being viewed.
 // Rows are built with exactly the same month-scoped rules totals()
@@ -277,8 +287,17 @@ function totals(){const upto=t=>monthOf(t.date)<=month;
 // only) + this month's extra for the other side. Zero Monthly Auto
 // entries are listed at AED 0.
 function breakdownRows(kind){const rows=[];const upto=t=>monthOf(t.date)<=month;
- const row=(name,category,amount,date,hold)=>rows.push({name:name||'',category:category||'No Category',amount:+amount||0,date:date||'',hold:hold||null});
+ const row=(name,category,amount,date,hold,ts)=>rows.push({name:name||'',category:category||'No Category',amount:+amount||0,date:date||'',hold:hold||null,ts:ts||0});
  const latestDate=(list,fallback)=>list.map(t=>t.date).filter(Boolean).sort().pop()||fallback||'';
+ if(kind==='cash'){
+  // Every actual cash movement up to the viewed month (not only this
+  // month), newest first, signed + received / - paid. Same cashDelta
+  // totals() sums, so rows add up to Dashboard Cash exactly, even
+  // when it is negative. Unpaid balances and AED 0 entries: no row.
+  txs.filter(upto).forEach(t=>{const d=cashDelta(t);if(!d)return;
+   const p=t.personId?persons.find(x=>x.id===t.personId):null;
+   row(t.name||(p&&p.name),t.category||(p&&p.category),d,t.date,null,t.ts);});}
+ else
  if(kind==='totalIncome'||kind==='totalExpense'){const type=kind==='totalIncome'?'income':'expense';
   txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===type&&upto(t)).forEach(t=>{
    const amt=plainEnteredInMonth(t,month);if(amt>0)row(t.name,t.category,amt,t.date);});
@@ -305,13 +324,17 @@ function breakdownRows(kind){const rows=[];const upto=t=>monthOf(t.date)<=month;
     if(p.kind==='pay'&&extra>0)row(p.name,p.category,extra,date);}
    else{if(p.kind==='pay'&&c.balance>0)row(p.name,p.category,c.balance,date,{collection:'persons',id:p.id,held:holdActive(p)});
     if(p.kind!=='pay'&&extra>0)row(p.name,p.category,extra,date,{collection:'persons',id:p.id,held:holdActive(p)});}});}
- return rows.sort((a,b)=>String(b.date).localeCompare(String(a.date))||String(a.name).localeCompare(String(b.name)));}
+ return rows.sort((a,b)=>String(b.date).localeCompare(String(a.date))||((b.ts||0)-(a.ts||0))||String(a.name).localeCompare(String(b.name)));}
 function breakdownHtml(kind){const t=totals();
- const meta={totalIncome:['Total Income',t.totalIncome,'recv','+'],totalExpense:['Total Expense',t.totalExpense,'topay','−'],
+ const meta={cash:['Cash in hand',t.cash,t.cash<0?'topay':'recv',''],
+  totalIncome:['Total Income',t.totalIncome,'recv','+'],totalExpense:['Total Expense',t.totalExpense,'topay','−'],
   toReceive:['To receive',t.toReceive,'torecv','+'],toPay:['To pay',t.toPay,'topay','−']}[kind];
  const rows=breakdownRows(kind);
  return `${backBtn()}<div class="hero"><div class="lbl">${meta[0]} · ${esc(monthLabel())}</div><div class="big ${meta[2]}">${fmt(meta[1])}</div>${kind==='toPay'&&t.toPayHold>0?`<div class="lbl">Hold ${fmt(t.toPayHold)} (${t.toPayHoldCount})</div>`:''}</div>
- ${rows.map(r=>`<div class="card"><div class="row"><b style="font-size:14px">${esc(r.name)}</b><b class="${meta[2]}" style="font-size:14.5px">${meta[3]}${fmt(r.amount)}</b></div><div style="margin-top:6px"><span class="chip">${esc(r.category)}</span> <span class="muted">${esc(fmtDate(r.date))}</span></div>${r.hold?`<div class="row" style="margin-top:8px"><span><b>Hold</b>${r.hold.held?' <span class="chip part">Hold</span>':''}</span><label class="toggle"><input type="checkbox" data-hold-collection="${esc(r.hold.collection)}" data-hold-id="${esc(r.hold.id)}" ${r.hold.held?'checked':''}><span class="track"></span></label></div>`:''}</div>`).join('')||'<div class="card empty">No entry.</div>'}`;}
+ ${rows.map(r=>{const sign=kind==='cash'?(r.amount<0?'−':'+'):meta[3];
+  const cls=kind==='cash'?(r.amount<0?'topay':'recv'):meta[2];
+  const amt=kind==='cash'?Math.abs(r.amount):r.amount;
+  return `<div class="card"><div class="row"><b style="font-size:14px">${esc(r.name)}</b><b class="${cls}" style="font-size:14.5px">${sign}${fmt(amt)}</b></div><div style="margin-top:6px"><span class="chip">${esc(r.category)}</span> <span class="muted">${esc(fmtDate(r.date))}</span></div>${r.hold?`<div class="row" style="margin-top:8px"><span><b>Hold</b>${r.hold.held?' <span class="chip part">Hold</span>':''}</span><label class="toggle"><input type="checkbox" data-hold-collection="${esc(r.hold.collection)}" data-hold-id="${esc(r.hold.id)}" ${r.hold.held?'checked':''}><span class="track"></span></label></div>`:''}</div>`;}).join('')||'<div class="card empty">No entry.</div>'}`;}
 async function toggleHold(collection,id,on){
  const obj=(collection==='persons'?persons:txs).find(x=>x.id===id);if(!obj)return;
  const prev={toPayHold:obj.toPayHold,toPayHoldMonth:obj.toPayHoldMonth};
@@ -525,7 +548,7 @@ function homeHtml(){const t=totals();
   return c.balance>0||(c.balance===0&&zeroAutoPending(p,month));});
  const entries=txs.filter(x=>x.kind==='entry'&&!x.personId&&monthOf(x.date)===month&&(x.manualAdd||!matchPerson(x.name,x.type==='expense'?'pay':'receive')));
  return `${header()}
- <div class="card cash"><div class="lbl">Cash in hand</div><div class="big">${fmt(t.cash)}</div></div>
+ <div class="card cash" data-breakdown="cash"><div class="lbl">Cash in hand ›</div><div class="big">${fmt(t.cash)}</div></div>
  <div class="grid">
  <div class="card stat" data-breakdown="totalIncome"><div class="lbl">Total Income ›</div><div class="big recv">${fmt(t.totalIncome)}</div></div>
  <div class="card stat" data-breakdown="totalExpense"><div class="lbl">Total Expense ›</div><div class="big topay">${fmt(t.totalExpense)}</div></div>
