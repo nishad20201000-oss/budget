@@ -188,7 +188,7 @@ function personCalc(p,asOf){const mine=pTxs(p.id).filter(t=>!asOf||monthOf(t.dat
  const paid=mine.filter(t=>t.kind==='payment').reduce((sum,t)=>sum+ +t.amount,0)
   -mine.filter(t=>t.kind==='extraReturn').reduce((sum,t)=>sum+ +t.amount,0);
  const balance=owed-paid,extra=Math.max(0,-balance);
- return{owed,paid,balance,extra,full:owed>0&&balance===0};}
+ return{owed,paid,balance,extra,full:owed>0&&balance===0&&!zeroAutoPending(p,asOf)};}
 function totals(){const upto=t=>monthOf(t.date)<=month;
  // Plain entries not yet settled carry forward until made partial/full.
  const plain=type=>txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===type&&upto(t));
@@ -249,6 +249,15 @@ function autoAmount(p){
 // AED 0 entry every month, amount entered later by editing that
 // entry), not a missing amount to replace with the owed total.
 function hasAutoAmount(p){return [p.monthlyAmount,p.autoAmount,p.monthlyAmt].some(x=>x!=null&&x!=='');}
+// A current-month AED 0 Monthly Auto entry is still pending: Nishad
+// enters the real amount later by editing it. It must show on the
+// Dashboard Partial Payment list at AED 0 even though its balance is
+// 0, and it must not count as Full Paid for the current month just
+// because earlier months were settled. Past months, OFF customers,
+// deleted entries and entries already edited to a real amount are
+// unaffected, so Full Paid history and all totals stay as before.
+function zeroAutoPending(p,asOf){const m=asOf||curMonth();
+ return m===curMonth()&&autoIsOn(p)&&autoAmount(p)===0&&txs.some(t=>t.personId===p.id&&t.kind==='entry'&&t.autoKey===p.id+'_'+m&&+t.amount===0&&monthOf(t.date)===m);}
 // Deterministic ids must be a single Firestore path segment. A person
 // id containing '/' would turn 'auto_<id>_<month>' into a nested path:
 // setDoc would "succeed" in a subcollection the app never reads, so the
@@ -400,7 +409,9 @@ function render(){if(!monthPinned&&month!==curMonth())month=curMonth();ensureMon
  if(wasSearch&&tab==='people'){const si=$('custSearch');if(si){si.focus();try{si.setSelectionRange(caret,caret);}catch(e){}}}}
 function monthLabel(){const a=month.split('-').map(Number);return new Date(a[0],a[1]-1,1).toLocaleDateString('en-US',{month:'long',year:'numeric'});}
 function homeHtml(){const t=totals();
- const partial=persons.filter(p=>monthOf(p.date)<=month&&personCalc(p,month).balance>0);
+ const partial=persons.filter(p=>{if(monthOf(p.date)>month)return false;
+  const c=personCalc(p,month);
+  return c.balance>0||(c.balance===0&&zeroAutoPending(p,month));});
  const entries=txs.filter(x=>x.kind==='entry'&&!x.personId&&monthOf(x.date)===month&&(x.manualAdd||!matchPerson(x.name,x.type==='expense'?'pay':'receive')));
  return `${header()}
  <div class="card cash"><div class="lbl">Cash in hand</div><div class="big">${fmt(t.cash)}</div></div>
@@ -477,7 +488,7 @@ function bindPeople(){bindHeader();$('addCustomer').onclick=()=>openScreen({kind
  const si=$('custSearch');si.oninput=()=>{custSearch=si.value;$('custList').innerHTML=custListHtml(custShown());bindCustCards();};
  document.querySelectorAll('[data-custcat]').forEach(b=>b.onclick=()=>{custCat=b.dataset.custcat;render();});
  bindCustCards();}
-function fullHtml(){const list=persons.filter(p=>monthOf(p.date)<=month&&personCalc(p,month).balance===0&&personCalc(p,month).paid>0);
+function fullHtml(){const list=persons.filter(p=>monthOf(p.date)<=month&&personCalc(p,month).balance===0&&personCalc(p,month).paid>0&&!zeroAutoPending(p,month));
  return `${header()}<div class="hero full"><div class="lbl">Full Payment list</div><div class="big">${list.length} people</div></div>
  ${list.map(p=>{const c=personCalc(p,month);
  return `<div class="card"><div class="row"><b style="font-size:14px">${esc(p.name)}</b><b class="recv">${fmt(c.owed)}</b></div>${p.category?`<span class="chip">${esc(p.category)}</span>`:''}<div class="row" style="margin-top:9.5px"><button class="editbtn" data-openfull="${p.id}">Profile ›</button><button class="editbtn" data-editp="${p.id}">Edit ✏️</button><button class="orange" data-reverse="${p.id}">Reverse ↩</button></div></div>`;}).join('')||'<div class="card empty">Nobody is Full yet.<div style="margin-top:14px"><button class="green" id="goDash" style="width:100%;border-radius:15.5px;padding:12.5px">Go to Dashboard ›</button></div></div>'}`;}
