@@ -164,10 +164,14 @@ const col=n=>FB.collection(db,'users',uid,'apps','budget',n);
 const docRef=(n,id)=>FB.doc(db,'users',uid,'apps','budget',n,id);
 function subscribe(){unsubs.forEach(u=>u());unsubs=[];autoLoaded={persons:false,txs:false,settings:false};
  const onErr=e=>{screen={kind:'error',msg:'Data could not load: '+friendly(e)+' Check Firestore rules are Published.'};render();};
- unsubs.push(FB.onSnapshot(col('categories'),s=>{cats=s.docs.map(d=>({id:d.id,...d.data()}));seedCats();render();},onErr));
- unsubs.push(FB.onSnapshot(col('persons'),s=>{persons=s.docs.map(d=>({id:d.id,...d.data()}));autoLoaded.persons=true;render();ensureMonthlyAuto();},onErr));
+ unsubs.push(FB.onSnapshot(col('categories'),s=>{cats=s.docs.map(d=>({...d.data(),id:d.id}));seedCats();render();},onErr));
+ // Doc id is authoritative and must win over any stale id field stored
+ // inside the document data: a copied/old id field would make two
+ // customers share one Monthly Auto key, so the second customer's
+ // entry was skipped as "already exists" (shown ON, no entry).
+ unsubs.push(FB.onSnapshot(col('persons'),s=>{persons=s.docs.map(d=>({...d.data(),id:d.id}));autoLoaded.persons=true;render();ensureMonthlyAuto();},onErr));
  unsubs.push(FB.onSnapshot(col('settings'),s=>{autoDone=new Set(s.docs.map(d=>d.id));autoLoaded.settings=true;cleanupDeletedAuto();ensureMonthlyAuto();},e=>{console.warn('Budget settings load failed, Monthly Auto continues without deleted markers',e&&e.code);autoLoaded.settings=true;ensureMonthlyAuto();}));
- unsubs.push(FB.onSnapshot(col('transactions'),s=>{const seen=new Set();txs=s.docs.map(d=>({id:d.id,...d.data()}))
+ unsubs.push(FB.onSnapshot(col('transactions'),s=>{const seen=new Set();txs=s.docs.map(d=>({...d.data(),id:d.id}))
   .filter(t=>!(t.autoKey&&monthOf(t.date)>curMonth()))
   .filter(t=>{if(!t.autoKey)return true;if(seen.has(t.autoKey))return false;seen.add(t.autoKey);return true;})
   .sort((a,b)=>String(b.date).localeCompare(String(a.date))||((b.ts||0)-(a.ts||0)));autoLoaded.txs=true;render();cleanupDeletedAuto();ensureMonthlyAuto();},onErr));
@@ -241,17 +245,36 @@ function autoIsOn(p){return !!(p&&p.monthlyAuto&&p.autoActive!==false);}
 function autoAmount(p){
  const v=[p.monthlyAmount,p.autoAmount,p.monthlyAmt].find(x=>x!=null&&x!=='');
  return Math.abs(parseFloat(String(v??'').replace(/[^0-9.\-]/g,''))||0);}
+// Deterministic ids must be a single Firestore path segment. A person
+// id containing '/' would turn 'auto_<id>_<month>' into a nested path:
+// setDoc would "succeed" in a subcollection the app never reads, so the
+// entry silently never appeared and addDoc fallback never ran. Encode
+// every unsafe character; the autoKey FIELD keeps the raw key, so
+// existing entries are still recognised and never duplicated.
+function autoDocId(key){return 'auto_'+String(key).replace(/[^A-Za-z0-9_-]/g,c=>'%'+c.charCodeAt(0).toString(16).padStart(2,'0'));}
+// Deleted-auto markers are month-specific by construction: the marker
+// id carries the full autoKey '<personId>_<YYYY-MM>'. Deleting one
+// month's entry blocks only that month; an old month's marker (or a
+// legacy person-only marker) must never block a new month. Check both
+// the encoded id and the raw id older versions wrote.
+function autoDeleted(key){return autoDone.has(autoDocId(key))||autoDone.has('auto_'+key);}
 function cleanupDeletedAuto(){if(!uid||!FB)return;
- // A settings marker only exists because that auto entry was deleted.
- // If the settings snapshot arrived late and the entry was recreated in
- // the meantime, remove it again so a deleted auto stays deleted.
- txs.filter(t=>t.autoKey&&autoDone.has('auto_'+t.autoKey)).forEach(t=>{FB.deleteDoc(docRef('transactions',t.id)).catch(e=>console.warn('Budget deleted-auto cleanup failed',e&&e.code));});}
+ // A settings marker only exists because that month's auto entry was
+ // deleted. If the settings snapshot arrived late and the entry was
+ // recreated in the meantime, remove it again so a deleted auto stays
+ // deleted -- for that month only.
+ txs.filter(t=>t.autoKey&&autoDeleted(t.autoKey)).forEach(t=>{FB.deleteDoc(docRef('transactions',t.id)).catch(e=>console.warn('Budget deleted-auto cleanup failed',e&&e.code));});}
 async function writeAuto(key,data){
  // Deterministic doc id first (idempotent). A hanging write must not
  // block the other customers, so time out and fall back to addDoc;
  // duplicate autoKeys are de-duplicated when transactions load.
  const timed=(pr,ms)=>Promise.race([pr,new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),ms))]);
- try{await timed(FB.setDoc(docRef('transactions','auto_'+key),data),10000);return true;}
+ try{await timed(FB.setDoc(docRef('transactions',autoDocId(key)),data),10000);
+  // Read back: a write that landed somewhere the transactions snapshot
+  // cannot see must not count as success.
+  if(FB.getDoc){const snap=await timed(FB.getDoc(docRef('transactions',autoDocId(key))),10000);
+   if(snap&&typeof snap.exists==='function'&&!snap.exists())throw new Error('auto write not visible');}
+  return true;}
  catch(e){console.warn('Budget Monthly Auto write failed, retrying via addDoc',key,e&&e.code);
   try{await timed(FB.addDoc(col('transactions'),data),10000);return true;}
   catch(e2){console.warn('Budget Monthly Auto write failed again, will retry',key,e2&&e2.code);return false;}}}
@@ -281,12 +304,17 @@ async function ensureMonthlyAuto(){
   const created=normMonth(p.date)||normMonth(p.createdAt)||normMonth(p.created)||normMonth(p.ts);
   const start=normMonth(p.autoStartMonth)||created;
   const initialThisMonth=mine.some(t=>t.kind==='entry'&&!t.autoKey&&normMonth(t.date)===target&&(+t.amount>0));
+  // Real creation time beats the editable Date field: a customer added
+  // in December with the Date set to January (or edited in January)
+  // is NOT new in January. Any timestamp evidence from before this
+  // month -- person createdAt/ts, or the initial entry's own ts --
+  // means the customer already existed, so this month's auto is due.
+  const existedBefore=[normMonth(p.createdAt),normMonth(p.created),normMonth(p.ts),
+   ...mine.map(t=>normMonth(t.ts))].some(m=>m&&m<target);
   // No-double-charge skip only when auto genuinely started this
-  // month: created this month, initial entry this month, and the
-  // auto start is not before this month. If auto was set in an
-  // earlier month (start < target), this month's auto entry is due
-  // even if another entry was added this month.
-  const genuinelyNew=created===target&&initialThisMonth&&!priorTx&&!(start&&start<target);
+  // month: created this month, initial entry this month, auto start
+  // not before this month, and no evidence of existing before it.
+  const genuinelyNew=created===target&&initialThisMonth&&!priorTx&&!existedBefore&&!(start&&start<target);
   const months=new Set();
   if(start&&start<target){
    let m=addMonths(start,1);
@@ -296,8 +324,9 @@ async function ensureMonthlyAuto(){
   for(const m of months){
    if(m>target)continue;
    const key=p.id+'_'+m;
-   if(autoEnsuring.has(key)||autoDone.has('auto_'+key))continue;
-   if(txs.some(t=>t.autoKey===key||t.id==='auto_'+key))continue;
+   // Only THIS month's deletion marker blocks this month.
+   if(autoEnsuring.has(key)||autoDeleted(key))continue;
+   if(txs.some(t=>t.autoKey===key||t.id===autoDocId(key)||t.id==='auto_'+key))continue;
    if(Date.now()-(autoTried.get(key)||0)<10000)continue;
    autoEnsuring.add(key);autoTried.set(key,Date.now());
    const data={personId:p.id,name:p.name||'',amount:amt,type:p.kind==='pay'?'expense':'income',category:p.category||'',date:m+'-01',kind:'entry',autoKey:key,note:'Monthly Auto',ts:Date.now()};
@@ -308,7 +337,7 @@ async function ensureMonthlyAuto(){
 setInterval(()=>{ensureMonthlyAuto();},30000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)ensureMonthlyAuto();});
 window.addEventListener('focus',()=>ensureMonthlyAuto());
-async function deleteTx(t){if(t.autoKey){autoDone.add('auto_'+t.autoKey);try{await FB.setDoc(docRef('settings','auto_'+t.autoKey),{done:true});}catch(e){}}
+async function deleteTx(t){if(t.autoKey){autoDone.add(autoDocId(t.autoKey));try{await FB.setDoc(docRef('settings',autoDocId(t.autoKey)),{done:true,autoKey:t.autoKey});}catch(e){}}
  await FB.deleteDoc(docRef('transactions',t.id));}
 function nav(){const items=[['home','Dashboard'],['people','Customers'],['transactions','Transactions'],['full','Full Paid'],['categories','Categories']];
  $('nav').innerHTML=items.map(([k,l])=>`<button data-tab="${k}" class="${tab===k?'on':''}">${l}</button>`).join('');
@@ -531,7 +560,7 @@ function renderScreen(v){const s=screen;
     if(diff!==0)await FB.addDoc(col('transactions'),{personId:p.id,name,amount:diff,type:effKind==='pay'?'expense':'income',category:data.category,date,kind:'entry',note:'Edit',ts:Date.now()});
    }else{
     const data={name,kind:effKind,category:$('fCat').value,date,monthlyAuto:$('fAuto').checked,
-     autoActive:$('fAuto').checked,autoStartMonth:$('fAuto').checked?monthOf(date):'',monthlyAmount:amt,note:$('fNote').value};
+     autoActive:$('fAuto').checked,autoStartMonth:$('fAuto').checked?monthOf(date):'',monthlyAmount:amt,note:$('fNote').value,ts:Date.now()};
     const ref=await FB.addDoc(col('persons'),data);
     if(pf.entryId)await FB.updateDoc(docRef('transactions',pf.entryId),{personId:ref.id,name,amount:amt,category:data.category});
     else await FB.addDoc(col('transactions'),{personId:ref.id,name,amount:amt,type:effKind==='pay'?'expense':'income',category:data.category,date,kind:'entry',note:data.note,ts:Date.now()});
