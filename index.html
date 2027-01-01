@@ -189,21 +189,34 @@ function personCalc(p,asOf){const mine=pTxs(p.id).filter(t=>!asOf||monthOf(t.dat
   -mine.filter(t=>t.kind==='extraReturn').reduce((sum,t)=>sum+ +t.amount,0);
  const balance=owed-paid,extra=Math.max(0,-balance);
  return{owed,paid,balance,extra,full:owed>0&&balance===0&&!zeroAutoPending(p,asOf)};}
+// Extra is month-scoped on the Dashboard: extra received in December
+// must not show or count again in January -- January shows only what
+// is still to receive/pay there. So a month counts only the extra
+// that arose (or grew) in that month: extra held at month end minus
+// extra already held at the previous month end, never below 0.
+// December view still shows December extra; the person's Profile and
+// Customers status keep the full extra still held (returnable there),
+// and Cash in hand keeps the actual cash received. If a January entry
+// uses up December extra, January simply shows the remaining balance
+// to receive (or nothing), with no extra row.
+function extraInMonth(p,m){return Math.max(0,personCalc(p,m).extra-personCalc(p,addMonths(m,-1)).extra);}
 function totals(){const upto=t=>monthOf(t.date)<=month;
  // Plain entries not yet settled carry forward until made partial/full.
  const plain=type=>txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===type&&upto(t));
  const pendInc=plain('income').reduce((sum,t)=>sum+ +t.amount,0),pendExp=plain('expense').reduce((sum,t)=>sum+ +t.amount,0);
  const pendIncNet=plain('income').reduce((sum,t)=>sum+(+t.amount-(+t.paidNow||0)),0),pendExpNet=plain('expense').reduce((sum,t)=>sum+(+t.amount-(+t.paidNow||0)),0);
  // Total = full amounts entered up to this month: plain entries plus each
- // customer's whole total due (or net paid, if extra is still held).
+ // customer's whole total due, plus only extra that arose this month
+ // (extra carried from an earlier month is not counted again).
  // Part payments are NOT added on top of the total due (5000/1000 -> 5000).
  let totalIncome=pendInc,totalExpense=pendExp,toReceive=pendIncNet,toPay=pendExpNet;
  const extras=[];
  persons.filter(p=>monthOf(p.date)<=month).forEach(p=>{const c=personCalc(p,month);
-  const entered=Math.max(c.owed,c.paid);
-  if(p.kind==='pay'){totalExpense+=entered;toPay+=Math.max(c.balance,0);toReceive+=c.extra;}
-  else{totalIncome+=entered;toReceive+=Math.max(c.balance,0);toPay+=c.extra;}
-  if(c.extra>0)extras.push({p,extra:c.extra});});
+  const carried=Math.min(personCalc(p,addMonths(month,-1)).extra,c.extra);
+  const entered=Math.max(c.owed,c.paid)-carried,extra=extraInMonth(p,month);
+  if(p.kind==='pay'){totalExpense+=entered;toPay+=Math.max(c.balance,0);toReceive+=extra;}
+  else{totalIncome+=entered;toReceive+=Math.max(c.balance,0);toPay+=extra;}
+  if(extra>0)extras.push({p,extra});});
  // Cash = only cash actually received minus cash actually paid, carried in.
  let cash=0;txs.filter(upto).forEach(t=>{
   if(t.kind==='entry'&&!t.personId&&+t.paidNow)cash+=t.type==='income'?+t.paidNow:-t.paidNow;
@@ -214,10 +227,12 @@ function totals(){const upto=t=>monthOf(t.date)<=month;
 // Rows are built with exactly the same rules totals() uses, so the
 // listed amounts always add up to the Dashboard figure:
 // Total Income/Expense = plain entries up to this month + each
-// customer's entered total (entry amounts, plus any extra still held
-// when they paid more than they owed). To receive/pay = plain entries
-// still unsettled + customer balances still open + extra held for the
-// other side. Zero Monthly Auto entries are listed at AED 0.
+// customer's entered total (entry amounts, plus only extra that arose
+// in the viewed month -- extra carried from an earlier month, e.g.
+// December extra viewed in January, is not listed or counted again).
+// To receive/pay = plain entries still unsettled + customer balances
+// still open + this month's extra for the other side. Zero Monthly
+// Auto entries are listed at AED 0.
 function breakdownRows(kind){const rows=[];const upto=t=>monthOf(t.date)<=month;
  const row=(name,category,amount,date)=>rows.push({name:name||'',category:category||'No Category',amount:+amount||0,date:date||''});
  const latestDate=(list,fallback)=>list.map(t=>t.date).filter(Boolean).sort().pop()||fallback||'';
@@ -227,16 +242,18 @@ function breakdownRows(kind){const rows=[];const upto=t=>monthOf(t.date)<=month;
   persons.filter(p=>monthOf(p.date)<=month&&(kind==='totalIncome'?p.kind!=='pay':p.kind==='pay')).forEach(p=>{
    const mine=pTxs(p.id).filter(upto),c=personCalc(p,month);
    mine.filter(t=>t.kind==='entry').forEach(t=>row(t.name||p.name,t.category||p.category,t.amount,t.date));
-   if(c.paid>c.owed)row(p.name,p.category,c.paid-c.owed,latestDate(mine.filter(t=>t.kind==='payment'),p.date));});}
+   const extra=extraInMonth(p,month);
+   if(extra>0)row(p.name,p.category,extra,latestDate(mine.filter(t=>t.kind==='payment'&&monthOf(t.date)===month),p.date));});}
  else{const recv=kind==='toReceive';
   txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===(recv?'income':'expense')&&upto(t)).forEach(t=>{
    const net=+t.amount-(+t.paidNow||0);if(net!==0)row(t.name,t.category,net,t.date);});
   persons.filter(p=>monthOf(p.date)<=month).forEach(p=>{const c=personCalc(p,month);
    const mine=pTxs(p.id).filter(upto),date=latestDate(mine,p.date);
+   const extra=extraInMonth(p,month);
    if(recv){if(p.kind!=='pay'&&c.balance>0)row(p.name,p.category,c.balance,date);
-    if(p.kind==='pay'&&c.extra>0)row(p.name,p.category,c.extra,date);}
+    if(p.kind==='pay'&&extra>0)row(p.name,p.category,extra,date);}
    else{if(p.kind==='pay'&&c.balance>0)row(p.name,p.category,c.balance,date);
-    if(p.kind!=='pay'&&c.extra>0)row(p.name,p.category,c.extra,date);}});}
+    if(p.kind!=='pay'&&extra>0)row(p.name,p.category,extra,date);}});}
  return rows.sort((a,b)=>String(b.date).localeCompare(String(a.date))||String(a.name).localeCompare(String(b.name)));}
 function breakdownHtml(kind){const t=totals();
  const meta={totalIncome:['Total Income',t.totalIncome,'recv','+'],totalExpense:['Total Expense',t.totalExpense,'topay','−'],
@@ -455,7 +472,7 @@ function homeHtml(){const t=totals();
  <div class="card stat" data-breakdown="totalExpense"><div class="lbl">Total Expense ›</div><div class="big topay">${fmt(t.totalExpense)}</div></div>
  <div class="card stat recvcard" data-breakdown="toReceive"><div class="lbl">To receive ›</div><div class="big torecv">${fmt(t.toReceive)}</div></div>
  <div class="card stat paycard" data-breakdown="toPay"><div class="lbl">To pay ›</div><div class="big topay">${fmt(t.toPay)}</div></div></div>
- ${t.extras.length?`<div class="redbox"><h3 style="margin-top:0">Extra</h3>${t.extras.map(({p,extra})=>`<div class="row"><b>${esc(p.name)}</b><b class="topay">${fmt(extra)}</b></div><button class="redb" data-extra="${p.id}" style="margin-top:8px">Extra Returned</button>`).join('')}</div>`:''}
+ ${t.extras.length?`<div class="redbox"><h3 style="margin-top:0">Extra</h3>${t.extras.map(({p,extra})=>`<div class="row"><b>${esc(p.name)}</b><b class="topay">${fmt(extra)}</b></div><button class="redb" data-extra="${p.id}" data-extra-amt="${extra}" style="margin-top:8px">Extra Returned</button>`).join('')}</div>`:''}
  <button class="orange" id="addBtn" style="width:100%;border-radius:15.5px;padding:12.5px;margin-top:9.5px">+ Add</button>
  ${partial.length?`<h3>Partial Payment</h3>${partial.map(p=>{const c=personCalc(p,month);return `<div class="card"><div class="row"><b>${esc(p.name)}</b><b class="${c.paid>0?'part':(p.kind==='pay'?'topay':'torecv')}">${fmt(c.balance)}</b></div><div class="grid" style="margin-top:8px"><button class="orange" data-partial="${p.id}">+ Partial Payment</button><button class="green" data-fullpay="${p.id}">Full Payment ✓</button></div></div>`;}).join('')}`:''}
  ${entries.length?`<h3>${esc(monthLabel())} entries</h3>${entries.map(x=>`<div class="card"><div class="row"><b>${esc(x.name||'')}</b><span><b class="${x.type==='income'?'recv':'topay'}">${x.type==='income'?'+':'−'}${fmt(x.amount)}</b> <button class="del" data-delentry="${x.id}">🗑</button></span></div>${x.manualAdd?'':`<div class="grid" style="margin-top:9.5px"><button class="orange" data-entrypartial="${x.id}">+ Partial Payment</button><button class="green" data-entryfull="${x.id}">Full Payment ✓</button></div>`}</div>`).join('')}`:''}`;}
@@ -482,7 +499,8 @@ function bindHome(){bindHeader();
  document.querySelectorAll('[data-delentry]').forEach(b=>b.onclick=()=>once(async()=>{const x=txs.find(t=>t.id===b.dataset.delentry);if(x)await deleteTx(x);}));
  document.querySelectorAll('[data-extra]').forEach(b=>b.onclick=()=>once(async()=>{
   const p=persons.find(x=>x.id===b.dataset.extra),c=personCalc(p);
-  if(c.extra>0)await FB.addDoc(col('transactions'),{personId:p.id,name:p.name,amount:c.extra,type:p.kind==='pay'?'expense':'income',category:p.category||'',date:today(),kind:'extraReturn',note:'Extra returned',ts:Date.now()});}));}
+  const amt=Math.min(c.extra,+b.dataset.extraAmt||c.extra);
+  if(amt>0)await FB.addDoc(col('transactions'),{personId:p.id,name:p.name,amount:amt,type:p.kind==='pay'?'expense':'income',category:p.category||'',date:today(),kind:'extraReturn',note:'Extra returned',ts:Date.now()});}));}
 function statusChip(p,c){if(c.extra>0)return `<span class="chip topay">Extra received</span>`;
  if(c.full)return `<span class="chip recv">Full Paid</span>`;
  if(c.paid>0)return `<span class="chip part">${p.kind==='pay'?'Balance to pay':'Balance to receive'}</span>`;
