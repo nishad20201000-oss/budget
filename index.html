@@ -207,19 +207,53 @@ function totals(){const upto=t=>monthOf(t.date)<=month;
   if(t.kind==='extraReturn')cash+=t.type==='income'?-t.amount:+t.amount;});
  return{totalIncome,totalExpense,cash,toReceive,toPay,extras};}
 const autoEnsuring=new Set(),autoTried=new Map();let autoGateSince=0,autoRetryTimer=null;
+// Normalise a month from any stored shape: 'YYYY-MM', 'YYYY-MM-DD',
+// Firestore Timestamp ({seconds} / toDate()), epoch ms, or Date.
+// Returns '' when unknown instead of guessing the current month --
+// guessing "this month" is what made Monthly Auto skip January for
+// customers with no prior entry (entries 0, balance 0).
+function normMonth(v){
+ if(v==null||v==='')return '';
+ if(typeof v==='object'){
+  if(typeof v.toDate==='function'){try{v=v.toDate();}catch(e){return '';}}
+  else if(typeof v.seconds==='number')v=new Date(v.seconds*1000);
+  else if(typeof v._seconds==='number')v=new Date(v._seconds*1000);
+ }
+ if(v instanceof Date){if(isNaN(v))return '';return v.getFullYear()+'-'+String(v.getMonth()+1).padStart(2,'0');}
+ if(typeof v==='number'&&v>0){const d=new Date(v>1e12?v:v*1000);return isNaN(d)?'':normMonth(d);}
+ const m=String(v).trim().match(/^(\d{4})[-/](\d{1,2})/);
+ if(m){const mo=+m[2];if(mo>=1&&mo<=12)return m[1]+'-'+String(mo).padStart(2,'0');}
+ return '';}
+function autoIsOn(p){
+ const on=p.monthlyAuto===true||p.monthlyAuto==='true'||p.monthlyAuto===1;
+ const off=p.autoActive===false||p.autoActive==='false'||p.autoActive===0;
+ return on&&!off;}
+function autoAmount(p){
+ const v=[p.monthlyAmount,p.autoAmount,p.monthlyAmt].find(x=>x!=null&&x!=='');
+ return Math.abs(parseFloat(String(v??'').replace(/[^0-9.\-]/g,''))||0);}
 function cleanupDeletedAuto(){if(!uid||!FB)return;
  // A settings marker only exists because that auto entry was deleted.
  // If the settings snapshot arrived late and the entry was recreated in
  // the meantime, remove it again so a deleted auto stays deleted.
  txs.filter(t=>t.autoKey&&autoDone.has('auto_'+t.autoKey)).forEach(t=>{FB.deleteDoc(docRef('transactions',t.id)).catch(e=>console.warn('Budget deleted-auto cleanup failed',e&&e.code));});}
+async function writeAuto(key,data){
+ // Deterministic doc id first (idempotent). A hanging write must not
+ // block the other customers, so time out and fall back to addDoc;
+ // duplicate autoKeys are de-duplicated when transactions load.
+ const timed=(pr,ms)=>Promise.race([pr,new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),ms))]);
+ try{await timed(FB.setDoc(docRef('transactions','auto_'+key),data),10000);return true;}
+ catch(e){console.warn('Budget Monthly Auto write failed, retrying via addDoc',key,e&&e.code);
+  try{await timed(FB.addDoc(col('transactions'),data),10000);return true;}
+  catch(e2){console.warn('Budget Monthly Auto write failed again, will retry',key,e2&&e2.code);return false;}}}
 async function ensureMonthlyAuto(){
- // Fill every month after the start month, up to the CURRENT month --
- // never a future month, and regardless of which month/tab is viewed.
- // Persons must be loaded. Transactions/settings get a short grace
- // period so deleted-auto markers and existing entries are seen first,
- // but a failed/delayed snapshot must never block Monthly Auto forever
- // (deterministic doc id prevents duplicates if we proceed without
- // them). One auto entry per customer per month, never twice.
+ // Every Monthly Auto ON customer with amount > 0 gets exactly one
+ // entry for the CURRENT month -- even with zero previous entries and
+ // even if autoStartMonth/date is stamped this month, next month,
+ // missing or in an odd format. The only skip: genuinely created this
+ // month AND already given an initial entry this month (that entry is
+ // this month's charge; auto starts next month, no double charge).
+ // Missed earlier months after the start month are backfilled (max
+ // 24). Never a future month. Deleted-auto markers are honoured.
  if(!uid||!FB||!autoLoaded.persons)return;
  if(!autoLoaded.txs||!autoLoaded.settings){
   if(!autoGateSince)autoGateSince=Date.now();
@@ -228,29 +262,34 @@ async function ensureMonthlyAuto(){
   const txsOk=autoLoaded.txs||waited>8000;
   if(!settingsOk||!txsOk){clearTimeout(autoRetryTimer);autoRetryTimer=setTimeout(ensureMonthlyAuto,settingsOk?3000:1000);return;}}
  autoGateSince=0;
- const target=curMonth();
+ const target=curMonth(),jobs=[];
  for(const p of persons){
-  if(!p.monthlyAuto||p.autoActive===false||!(+p.monthlyAmount>0))continue;
-  let start=p.autoStartMonth||monthOf(p.date);
-  const priorEvidence=monthOf(p.date)<target||txs.some(t=>t.personId===p.id&&monthOf(t.date)<target);
-  if(!/^\d{4}-\d{2}$/.test(start))start=priorEvidence?addMonths(target,-1):target;
-  // Repair: start month == current month (e.g. stamped by an edit or a
-  // toggle path) must not skip this month when the customer already
-  // existed last month -- January is due. No prior evidence = genuinely
-  // new this month, first auto next month (no double charge).
-  if(start===target&&priorEvidence)start=addMonths(target,-1);
-  for(let m=addMonths(start,1);m<=target;m=addMonths(m,1)){
+  if(!autoIsOn(p))continue;
+  const amt=autoAmount(p);if(!(amt>0))continue;
+  const mine=txs.filter(t=>t.personId===p.id);
+  const priorTx=mine.some(t=>{const m=normMonth(t.date);return m&&m<target;});
+  const created=normMonth(p.date)||normMonth(p.createdAt)||normMonth(p.created)||normMonth(p.ts);
+  const start=normMonth(p.autoStartMonth)||created;
+  const initialThisMonth=mine.some(t=>t.kind==='entry'&&!t.autoKey&&normMonth(t.date)===target&&(+t.amount>0));
+  const genuinelyNew=created===target&&initialThisMonth&&!priorTx;
+  const months=new Set();
+  if(start&&start<target){
+   let m=addMonths(start,1);
+   if(m<addMonths(target,-23))m=addMonths(target,-23);
+   for(;m<=target;m=addMonths(m,1))months.add(m);}
+  if(!genuinelyNew)months.add(target);
+  for(const m of months){
+   if(m>target)continue;
    const key=p.id+'_'+m;
-   if(autoEnsuring.has(key)||autoDone.has('auto_'+key)||txs.some(t=>t.autoKey===key))continue;
+   if(autoEnsuring.has(key)||autoDone.has('auto_'+key))continue;
+   if(txs.some(t=>t.autoKey===key||t.id==='auto_'+key))continue;
    if(Date.now()-(autoTried.get(key)||0)<10000)continue;
    autoEnsuring.add(key);autoTried.set(key,Date.now());
-   const data={personId:p.id,name:p.name,amount:+p.monthlyAmount,type:p.kind==='pay'?'expense':'income',category:p.category||'',date:m+'-01',kind:'entry',autoKey:key,note:'Monthly Auto',ts:Date.now()};
-   try{await FB.setDoc(docRef('transactions','auto_'+key),data);}
-   catch(e){console.warn('Budget Monthly Auto write failed, retrying via addDoc',key,e&&e.code);
-    try{await FB.addDoc(col('transactions'),data);}
-    catch(e2){console.warn('Budget Monthly Auto write failed again, will retry',key,e2&&e2.code);
-     autoTried.set(key,Date.now()-5000);clearTimeout(autoRetryTimer);autoRetryTimer=setTimeout(ensureMonthlyAuto,6000);}}
-   finally{autoEnsuring.delete(key);}}}}
+   const data={personId:p.id,name:p.name||'',amount:amt,type:p.kind==='pay'?'expense':'income',category:p.category||'',date:m+'-01',kind:'entry',autoKey:key,note:'Monthly Auto',ts:Date.now()};
+   jobs.push(writeAuto(key,data).then(ok=>{
+    if(!ok){autoTried.set(key,Date.now()-5000);clearTimeout(autoRetryTimer);autoRetryTimer=setTimeout(ensureMonthlyAuto,6000);}
+   }).finally(()=>autoEnsuring.delete(key)));}}
+ if(jobs.length)await Promise.allSettled(jobs);}
 setInterval(()=>{ensureMonthlyAuto();},30000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)ensureMonthlyAuto();});
 window.addEventListener('focus',()=>ensureMonthlyAuto());
@@ -329,7 +368,8 @@ function peopleHtml(){const shown=custShown();
  <div id="custList">${custListHtml(shown)}</div>`;}
 async function toggleAuto(p,on){if(!p)return;
  if(on){const start=addMonths(curMonth(),-1);
-  await FB.updateDoc(docRef('persons',p.id),{monthlyAuto:true,autoActive:true,monthlyAmount:+p.monthlyAmount||personCalc(p).owed,autoStartMonth:(p.autoStartMonth&&p.autoStartMonth>start&&p.autoStartMonth<=curMonth())?p.autoStartMonth:start});}
+  await FB.updateDoc(docRef('persons',p.id),{monthlyAuto:true,autoActive:true,monthlyAmount:autoAmount(p)||personCalc(p).owed,autoStartMonth:start});
+  setTimeout(ensureMonthlyAuto,800);}
  else await FB.updateDoc(docRef('persons',p.id),{monthlyAuto:true,autoActive:false});}
 function bindCustCards(){
  document.querySelectorAll('#custList .toggle').forEach(t=>t.onclick=e=>e.stopPropagation());
@@ -441,7 +481,7 @@ function renderScreen(v){const s=screen;
   <label>Total Amount (AED)</label><input id="fAmt" type="number" min="0" step="0.01" placeholder="5000" value="${p?personCalc(p).owed:(pf.amt||'')}">
   ${p?'':`<label id="recvLbl">${kind==='pay'?'Paid now (AED)':'Received now (AED)'}</label><input id="fRecv" type="number" min="0" step="0.01" placeholder="1000">
   <div class="balbox" id="balBox"></div>`}
-  <div class="autorow"><input type="checkbox" id="fAuto" ${p&&p.monthlyAuto?'checked':''}><span>Monthly Auto</span></div>
+  <div class="autorow"><input type="checkbox" id="fAuto" ${p&&autoIsOn(p)?'checked':''}><span>Monthly Auto</span></div>
   <label>Date</label><input id="fDate" type="date" value="${p?p.date:today()}">
   <label>Note (optional)</label><input id="fNote" value="${esc(p?p.note||'':'')}">
   <button class="orange" id="save" style="width:100%;padding:12.5px">Save ✓</button></div>`;
@@ -469,7 +509,7 @@ function renderScreen(v){const s=screen;
     const turningOn=$('fAuto').checked&&(!p.monthlyAuto||p.autoActive===false);
     const data={name,kind:effKind,category:$('fCat').value,date,monthlyAuto:$('fAuto').checked,
      autoActive:$('fAuto').checked?(turningOn?true:(p.autoActive!==false)):false,
-     autoStartMonth:$('fAuto').checked?(turningOn?(monthOf(p.date)<curMonth()?addMonths(curMonth(),-1):curMonth()):(p.autoStartMonth||monthOf(date))):'',
+     autoStartMonth:$('fAuto').checked?(turningOn?addMonths(curMonth(),-1):(normMonth(p.autoStartMonth)||addMonths(curMonth(),-1))):'',
      monthlyAmount:+p.monthlyAmount||amt,note:$('fNote').value};
     await FB.updateDoc(docRef('persons',p.id),data);
     const diff=amt-personCalc(p).owed;
