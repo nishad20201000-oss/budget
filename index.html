@@ -224,10 +224,20 @@ function normMonth(v){
  const m=String(v).trim().match(/^(\d{4})[-/](\d{1,2})/);
  if(m){const mo=+m[2];if(mo>=1&&mo<=12)return m[1]+'-'+String(mo).padStart(2,'0');}
  return '';}
-function autoIsOn(p){
- const on=p.monthlyAuto===true||p.monthlyAuto==='true'||p.monthlyAuto===1;
- const off=p.autoActive===false||p.autoActive==='false'||p.autoActive===0;
- return on&&!off;}
+// Single truth for Monthly Auto, used by the Customers toggle, the
+// Profile toggle, the Edit checkbox AND ensureMonthlyAuto, so what
+// the customer list shows is exactly what auto does.
+// App-written states: toggle/Profile OFF (temporary) writes
+// monthlyAuto:true + autoActive:false (boolean); Edit/Add OFF writes
+// monthlyAuto:false; ON writes monthlyAuto:true + autoActive:true.
+// So intentional OFF is exactly monthlyAuto falsy OR autoActive===false.
+// Any other stored shape (autoActive 'false'/0/missing, monthlyAuto
+// 'true'/1/any truthy) was shown ON by the old toggle expression
+// (monthlyAuto && autoActive!==false) while v3 auto skipped it --
+// that mismatch left shown-ON customers with no January entry.
+// Repair is logic-only: such records now count as ON, matching the
+// toggle; the next toggle/edit rewrites clean booleans.
+function autoIsOn(p){return !!(p&&p.monthlyAuto&&p.autoActive!==false);}
 function autoAmount(p){
  const v=[p.monthlyAmount,p.autoAmount,p.monthlyAmt].find(x=>x!=null&&x!=='');
  return Math.abs(parseFloat(String(v??'').replace(/[^0-9.\-]/g,''))||0);}
@@ -271,7 +281,12 @@ async function ensureMonthlyAuto(){
   const created=normMonth(p.date)||normMonth(p.createdAt)||normMonth(p.created)||normMonth(p.ts);
   const start=normMonth(p.autoStartMonth)||created;
   const initialThisMonth=mine.some(t=>t.kind==='entry'&&!t.autoKey&&normMonth(t.date)===target&&(+t.amount>0));
-  const genuinelyNew=created===target&&initialThisMonth&&!priorTx;
+  // No-double-charge skip only when auto genuinely started this
+  // month: created this month, initial entry this month, and the
+  // auto start is not before this month. If auto was set in an
+  // earlier month (start < target), this month's auto entry is due
+  // even if another entry was added this month.
+  const genuinelyNew=created===target&&initialThisMonth&&!priorTx&&!(start&&start<target);
   const months=new Set();
   if(start&&start<target){
    let m=addMonths(start,1);
@@ -358,7 +373,7 @@ function custFiltered(shown){const q=custSearch.trim().toLowerCase();
 function custListHtml(shown){const list=custFiltered(shown);
  if(!shown.length)return '<div class="card empty">No customer yet.</div>';
  if(!list.length)return '<div class="card empty">No customer found.</div>';
- return list.map(p=>{const c=personCalc(p);return `<div class="card" data-open="${p.id}"><div class="row"><b style="font-size:14px">${esc(p.name)}</b>${statusChip(p,c)}</div>${p.category?`<span class="chip">${esc(p.category)}</span>`:''}${p.monthlyAmount?`<div class="row" style="margin-top:8px"><span><b>Monthly Auto ${fmt(p.monthlyAmount)}</b></span><label class="toggle"><input type="checkbox" data-auto="${p.id}" ${(p.monthlyAuto&&p.autoActive!==false)?'checked':''}><span class="track"></span></label></div>`:''}</div>`;}).join('');}
+ return list.map(p=>{const c=personCalc(p);return `<div class="card" data-open="${p.id}"><div class="row"><b style="font-size:14px">${esc(p.name)}</b>${statusChip(p,c)}</div>${p.category?`<span class="chip">${esc(p.category)}</span>`:''}${autoAmount(p)>0?`<div class="row" style="margin-top:8px"><span><b>Monthly Auto ${fmt(autoAmount(p))}</b></span><label class="toggle"><input type="checkbox" data-auto="${p.id}" ${autoIsOn(p)?'checked':''}><span class="track"></span></label></div>`:''}</div>`;}).join('');}
 function peopleHtml(){const shown=custShown();
  const present=[...new Set(shown.map(p=>p.category).filter(Boolean))];
  if(custCat!=='all'&&!present.includes(custCat))custCat='all';
@@ -506,17 +521,17 @@ function renderScreen(v){const s=screen;
     if(rec<=0)return;
     await FB.addDoc(col('transactions'),{personId:matched.id,name:matched.name,amount:rec,type:effKind==='pay'?'expense':'income',category:$('fCat').value||matched.category||'',date,kind:'payment',note:$('fNote').value,ts:Date.now()});
    }else if(p){
-    const turningOn=$('fAuto').checked&&(!p.monthlyAuto||p.autoActive===false);
+    const turningOn=$('fAuto').checked&&!autoIsOn(p);
     const data={name,kind:effKind,category:$('fCat').value,date,monthlyAuto:$('fAuto').checked,
-     autoActive:$('fAuto').checked?(turningOn?true:(p.autoActive!==false)):false,
+     autoActive:$('fAuto').checked,
      autoStartMonth:$('fAuto').checked?(turningOn?addMonths(curMonth(),-1):(normMonth(p.autoStartMonth)||addMonths(curMonth(),-1))):'',
-     monthlyAmount:+p.monthlyAmount||amt,note:$('fNote').value};
+     monthlyAmount:autoAmount(p)||amt,note:$('fNote').value};
     await FB.updateDoc(docRef('persons',p.id),data);
     const diff=amt-personCalc(p).owed;
     if(diff!==0)await FB.addDoc(col('transactions'),{personId:p.id,name,amount:diff,type:effKind==='pay'?'expense':'income',category:data.category,date,kind:'entry',note:'Edit',ts:Date.now()});
    }else{
     const data={name,kind:effKind,category:$('fCat').value,date,monthlyAuto:$('fAuto').checked,
-     autoActive:true,autoStartMonth:$('fAuto').checked?monthOf(date):'',monthlyAmount:amt,note:$('fNote').value};
+     autoActive:$('fAuto').checked,autoStartMonth:$('fAuto').checked?monthOf(date):'',monthlyAmount:amt,note:$('fNote').value};
     const ref=await FB.addDoc(col('persons'),data);
     if(pf.entryId)await FB.updateDoc(docRef('transactions',pf.entryId),{personId:ref.id,name,amount:amt,category:data.category});
     else await FB.addDoc(col('transactions'),{personId:ref.id,name,amount:amt,type:effKind==='pay'?'expense':'income',category:data.category,date,kind:'entry',note:data.note,ts:Date.now()});
@@ -541,7 +556,7 @@ function renderScreen(v){const s=screen;
   <div class="profrow"><b>${balLbl}</b><b class="${c.extra>0?'topay':(c.paid>0&&!c.full?'part':(p.kind==='pay'?'topay':'torecv'))}" style="font-size:15.5px">${fmt(balAmt)}</b></div>
   </div>
   <div class="progbg"><div class="progfill" style="width:${pct}%;background:${progCol}"></div></div>
-  ${(p.monthlyAuto||(p.monthlyAmount&&+p.monthlyAmount!==c.owed))?`<div class="row" style="background:var(--input);border-radius:12.5px;padding:9.5px 10.5px;margin-bottom:10.5px"><span><b>Monthly Auto ${fmt(p.monthlyAmount||0)}</b></span><label class="toggle"><input type="checkbox" id="pAuto" ${(p.monthlyAuto&&p.autoActive!==false)?'checked':''}><span class="track"></span></label></div>`:''}
+  ${(p.monthlyAuto||(autoAmount(p)>0&&autoAmount(p)!==c.owed))?`<div class="row" style="background:var(--input);border-radius:12.5px;padding:9.5px 10.5px;margin-bottom:10.5px"><span><b>Monthly Auto ${fmt(autoAmount(p))}</b></span><label class="toggle"><input type="checkbox" id="pAuto" ${autoIsOn(p)?'checked':''}><span class="track"></span></label></div>`:''}
   <div class="muted" style="font-weight:700">Entries (${list.length})</div>
   ${list.length?list.map(t=>`<div class="entryrow"><span class="muted">${esc(fmtDate(t.date))}</span><span><b class="${t.kind==='payment'?'recv':(p.kind==='pay'?'topay':'torecv')}">${t.kind==='payment'?(p.kind==='pay'?'−':'+'):t.kind==='extraReturn'?(p.kind==='pay'?'+':'−'):''}${fmt(t.amount)}</b> <button class="del" data-deltx="${t.id}">🗑</button></span></div>`).join(''):'<div class="muted" style="margin-top:6px">No entry yet.</div>'}
   ${c.extra>0?`<button class="redb" id="pExtra" style="width:100%;border-radius:15.5px;padding:12.5px;margin-top:12.5px">${p.kind==='pay'?'Extra received back':'Extra returned'} ✓ ${fmt(c.extra)}</button>`
