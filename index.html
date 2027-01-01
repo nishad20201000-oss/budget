@@ -200,20 +200,41 @@ function personCalc(p,asOf){const mine=pTxs(p.id).filter(t=>!asOf||monthOf(t.dat
 // uses up December extra, January simply shows the remaining balance
 // to receive (or nothing), with no extra row.
 function extraInMonth(p,m){return Math.max(0,personCalc(p,m).extra-personCalc(p,addMonths(m,-1)).extra);}
+// Dashboard totals are month-scoped, not cumulative. A completed
+// (Full Paid) amount from an earlier month is NOT added again in the
+// next month: December 5000 fully paid shows in December only, and
+// January shows 0 for that customer unless a new January entry (e.g.
+// Monthly Auto, which is a new entry, not the completed one) comes.
+// Only the balance still remaining at the previous month end carries
+// into this month's total (December 5000, paid 1000 -> January total
+// carries 4000, never the full 5000 or the paid 1000). Extra already
+// held from an earlier month offsets this month's new entries, so a
+// prepaid entry is not counted again either; only extra that arose
+// this month is added. Cash in hand below stays cumulative on
+// purpose: it is the actual cash still in hand, not a month total.
+function enteredInMonth(p,m){const prev=personCalc(p,addMonths(m,-1));
+ const entries=pTxs(p.id).filter(t=>t.kind==='entry'&&monthOf(t.date)===m)
+  .reduce((sum,t)=>sum+ +t.amount,0);
+ return Math.max(prev.balance+entries,0)+extraInMonth(p,m);}
+// Plain (+ Add) entries follow the same rule: full amount in its own
+// month, only the still-unsettled remainder carried into later
+// months, nothing once completed. Overpaid plain extra counts only
+// in the month it arose, on the opposite side.
+const plainNet=t=>+t.amount-(+t.paidNow||0);
+function plainEnteredInMonth(t,m){if(monthOf(t.date)===m)return Math.max(+t.amount,+t.paidNow||0);
+ return monthOf(t.date)<m?Math.max(plainNet(t),0):0;}
+function plainOpenInMonth(t,m){return monthOf(t.date)<=m?Math.max(plainNet(t),0):0;}
+function plainExtraInMonth(t,m){return monthOf(t.date)===m?Math.max(-plainNet(t),0):0;}
 function totals(){const upto=t=>monthOf(t.date)<=month;
- // Plain entries not yet settled carry forward until made partial/full.
  const plain=type=>txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===type&&upto(t));
- const pendInc=plain('income').reduce((sum,t)=>sum+ +t.amount,0),pendExp=plain('expense').reduce((sum,t)=>sum+ +t.amount,0);
- const pendIncNet=plain('income').reduce((sum,t)=>sum+(+t.amount-(+t.paidNow||0)),0),pendExpNet=plain('expense').reduce((sum,t)=>sum+(+t.amount-(+t.paidNow||0)),0);
- // Total = full amounts entered up to this month: plain entries plus each
- // customer's whole total due, plus only extra that arose this month
- // (extra carried from an earlier month is not counted again).
- // Part payments are NOT added on top of the total due (5000/1000 -> 5000).
- let totalIncome=pendInc,totalExpense=pendExp,toReceive=pendIncNet,toPay=pendExpNet;
+ const sum=(list,fn)=>list.reduce((s,t)=>s+fn(t),0);
+ let totalIncome=sum(plain('income'),t=>plainEnteredInMonth(t,month)),
+     totalExpense=sum(plain('expense'),t=>plainEnteredInMonth(t,month)),
+     toReceive=sum(plain('income'),t=>plainOpenInMonth(t,month))+sum(plain('expense'),t=>plainExtraInMonth(t,month)),
+     toPay=sum(plain('expense'),t=>plainOpenInMonth(t,month))+sum(plain('income'),t=>plainExtraInMonth(t,month));
  const extras=[];
  persons.filter(p=>monthOf(p.date)<=month).forEach(p=>{const c=personCalc(p,month);
-  const carried=Math.min(personCalc(p,addMonths(month,-1)).extra,c.extra);
-  const entered=Math.max(c.owed,c.paid)-carried,extra=extraInMonth(p,month);
+  const entered=enteredInMonth(p,month),extra=extraInMonth(p,month);
   if(p.kind==='pay'){totalExpense+=entered;toPay+=Math.max(c.balance,0);toReceive+=extra;}
   else{totalIncome+=entered;toReceive+=Math.max(c.balance,0);toPay+=extra;}
   if(extra>0)extras.push({p,extra});});
@@ -224,29 +245,38 @@ function totals(){const upto=t=>monthOf(t.date)<=month;
   if(t.kind==='extraReturn')cash+=t.type==='income'?-t.amount:+t.amount;});
  return{totalIncome,totalExpense,cash,toReceive,toPay,extras};}
 // Breakdown behind each Dashboard total, for the month being viewed.
-// Rows are built with exactly the same rules totals() uses, so the
-// listed amounts always add up to the Dashboard figure:
-// Total Income/Expense = plain entries up to this month + each
-// customer's entered total (entry amounts, plus only extra that arose
-// in the viewed month -- extra carried from an earlier month, e.g.
-// December extra viewed in January, is not listed or counted again).
-// To receive/pay = plain entries still unsettled + customer balances
-// still open + this month's extra for the other side. Zero Monthly
-// Auto entries are listed at AED 0.
+// Rows are built with exactly the same month-scoped rules totals()
+// uses, so the listed amounts always add up to the Dashboard figure:
+// Total Income/Expense = this month's entries + only the balance
+// still remaining from earlier months (a completed earlier-month
+// payment is not listed again next month) + only extra that arose
+// in the viewed month. Earlier-month extra held offsets this
+// month's entries, so a prepaid entry lists only the part still to
+// receive/pay. To receive/pay = balances still open (remaining
+// only) + this month's extra for the other side. Zero Monthly Auto
+// entries are listed at AED 0.
 function breakdownRows(kind){const rows=[];const upto=t=>monthOf(t.date)<=month;
  const row=(name,category,amount,date)=>rows.push({name:name||'',category:category||'No Category',amount:+amount||0,date:date||''});
  const latestDate=(list,fallback)=>list.map(t=>t.date).filter(Boolean).sort().pop()||fallback||'';
  if(kind==='totalIncome'||kind==='totalExpense'){const type=kind==='totalIncome'?'income':'expense';
-  txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===type&&upto(t))
-   .forEach(t=>row(t.name,t.category,t.amount,t.date));
+  txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===type&&upto(t)).forEach(t=>{
+   const amt=plainEnteredInMonth(t,month);if(amt>0)row(t.name,t.category,amt,t.date);});
   persons.filter(p=>monthOf(p.date)<=month&&(kind==='totalIncome'?p.kind!=='pay':p.kind==='pay')).forEach(p=>{
-   const mine=pTxs(p.id).filter(upto),c=personCalc(p,month);
-   mine.filter(t=>t.kind==='entry').forEach(t=>row(t.name||p.name,t.category||p.category,t.amount,t.date));
+   const mine=pTxs(p.id).filter(upto),prev=personCalc(p,addMonths(month,-1));
+   if(prev.balance>0)row(p.name,p.category,prev.balance,
+    latestDate(mine.filter(t=>t.kind==='entry'&&monthOf(t.date)<month),p.date));
+   let offset=Math.max(-prev.balance,0);
+   mine.filter(t=>t.kind==='entry'&&monthOf(t.date)===month)
+    .sort((a,b)=>String(a.date).localeCompare(String(b.date))||((a.ts||0)-(b.ts||0)))
+    .forEach(t=>{const amt=Math.max(+t.amount-offset,0);offset=Math.max(offset- +t.amount,0);
+     if(amt>0||+t.amount===0)row(t.name||p.name,t.category||p.category,amt,t.date);});
    const extra=extraInMonth(p,month);
    if(extra>0)row(p.name,p.category,extra,latestDate(mine.filter(t=>t.kind==='payment'&&monthOf(t.date)===month),p.date));});}
  else{const recv=kind==='toReceive';
-  txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===(recv?'income':'expense')&&upto(t)).forEach(t=>{
-   const net=+t.amount-(+t.paidNow||0);if(net!==0)row(t.name,t.category,net,t.date);});
+  txs.filter(t=>t.kind==='entry'&&!t.personId&&upto(t)).forEach(t=>{
+   const own=t.type===(recv?'income':'expense');
+   const amt=own?plainOpenInMonth(t,month):plainExtraInMonth(t,month);
+   if(amt>0)row(t.name,t.category,amt,t.date);});
   persons.filter(p=>monthOf(p.date)<=month).forEach(p=>{const c=personCalc(p,month);
    const mine=pTxs(p.id).filter(upto),date=latestDate(mine,p.date);
    const extra=extraInMonth(p,month);
