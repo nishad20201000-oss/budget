@@ -225,6 +225,21 @@ function plainEnteredInMonth(t,m){if(monthOf(t.date)===m)return Math.max(+t.amou
  return monthOf(t.date)<m?Math.max(plainNet(t),0):0;}
 function plainOpenInMonth(t,m){return monthOf(t.date)<=m?Math.max(plainNet(t),0):0;}
 function plainExtraInMonth(t,m){return monthOf(t.date)===m?Math.max(-plainNet(t),0):0;}
+// To Pay Hold: a temporary switch on one To Pay row (a pay customer's
+// balance, a receive customer's extra that arose this month, or a
+// plain + Add row). Hold ON subtracts that row's CURRENT amount from
+// the Dashboard/Breakdown To Pay total only -- Total Expense, Cash,
+// To Receive, the Profile/Customers balance and Transactions are
+// untouched, nothing is paid or deleted. The switch is stored on the
+// person/plain transaction itself (toPayHold + toPayHoldMonth, the
+// month it was turned on), so it syncs and survives reload. It
+// applies from that month onward, including a balance carried into
+// next month, until turned OFF; months before it was turned on keep
+// their original total. If the balance changes (partial payment,
+// new Monthly Auto entry), the held amount follows the current row.
+// Once completed/Full Paid the row leaves To Pay and Hold has no
+// effect; turning it OFF restores the amount at once.
+function holdActive(o,m){return !!(o&&o.toPayHold&&(!o.toPayHoldMonth||o.toPayHoldMonth<=(m||month)));}
 function totals(){const upto=t=>monthOf(t.date)<=month;
  const plain=type=>txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===type&&upto(t));
  const sum=(list,fn)=>list.reduce((s,t)=>s+fn(t),0);
@@ -232,18 +247,24 @@ function totals(){const upto=t=>monthOf(t.date)<=month;
      totalExpense=sum(plain('expense'),t=>plainEnteredInMonth(t,month)),
      toReceive=sum(plain('income'),t=>plainOpenInMonth(t,month))+sum(plain('expense'),t=>plainExtraInMonth(t,month)),
      toPay=sum(plain('expense'),t=>plainOpenInMonth(t,month))+sum(plain('income'),t=>plainExtraInMonth(t,month));
+ let toPayHold=0,toPayHoldCount=0;
+ const addHold=amt=>{if(amt>0){toPayHold+=amt;toPayHoldCount++;}};
+ plain('expense').forEach(t=>{if(holdActive(t))addHold(plainOpenInMonth(t,month));});
+ plain('income').forEach(t=>{if(holdActive(t))addHold(plainExtraInMonth(t,month));});
  const extras=[];
  persons.filter(p=>monthOf(p.date)<=month).forEach(p=>{const c=personCalc(p,month);
   const entered=enteredInMonth(p,month),extra=extraInMonth(p,month);
-  if(p.kind==='pay'){totalExpense+=entered;toPay+=Math.max(c.balance,0);toReceive+=extra;}
-  else{totalIncome+=entered;toReceive+=Math.max(c.balance,0);toPay+=extra;}
+  if(p.kind==='pay'){totalExpense+=entered;toPay+=Math.max(c.balance,0);toReceive+=extra;
+   if(holdActive(p))addHold(Math.max(c.balance,0));}
+  else{totalIncome+=entered;toReceive+=Math.max(c.balance,0);toPay+=extra;
+   if(holdActive(p))addHold(extra);}
   if(extra>0)extras.push({p,extra});});
  // Cash = only cash actually received minus cash actually paid, carried in.
  let cash=0;txs.filter(upto).forEach(t=>{
   if(t.kind==='entry'&&!t.personId&&+t.paidNow)cash+=t.type==='income'?+t.paidNow:-t.paidNow;
   if(t.kind==='payment')cash+=t.type==='income'?+t.amount:-t.amount;
   if(t.kind==='extraReturn')cash+=t.type==='income'?-t.amount:+t.amount;});
- return{totalIncome,totalExpense,cash,toReceive,toPay,extras};}
+ return{totalIncome,totalExpense,cash,toReceive,toPay:Math.max(0,toPay-toPayHold),toPayGross:toPay,toPayHold,toPayHoldCount,extras};}
 // Breakdown behind each Dashboard total, for the month being viewed.
 // Rows are built with exactly the same month-scoped rules totals()
 // uses, so the listed amounts always add up to the Dashboard figure:
@@ -256,7 +277,7 @@ function totals(){const upto=t=>monthOf(t.date)<=month;
 // only) + this month's extra for the other side. Zero Monthly Auto
 // entries are listed at AED 0.
 function breakdownRows(kind){const rows=[];const upto=t=>monthOf(t.date)<=month;
- const row=(name,category,amount,date)=>rows.push({name:name||'',category:category||'No Category',amount:+amount||0,date:date||''});
+ const row=(name,category,amount,date,hold)=>rows.push({name:name||'',category:category||'No Category',amount:+amount||0,date:date||'',hold:hold||null});
  const latestDate=(list,fallback)=>list.map(t=>t.date).filter(Boolean).sort().pop()||fallback||'';
  if(kind==='totalIncome'||kind==='totalExpense'){const type=kind==='totalIncome'?'income':'expense';
   txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===type&&upto(t)).forEach(t=>{
@@ -276,21 +297,29 @@ function breakdownRows(kind){const rows=[];const upto=t=>monthOf(t.date)<=month;
   txs.filter(t=>t.kind==='entry'&&!t.personId&&upto(t)).forEach(t=>{
    const own=t.type===(recv?'income':'expense');
    const amt=own?plainOpenInMonth(t,month):plainExtraInMonth(t,month);
-   if(amt>0)row(t.name,t.category,amt,t.date);});
+   if(amt>0)row(t.name,t.category,amt,t.date,recv?null:{collection:'transactions',id:t.id,held:holdActive(t)});});
   persons.filter(p=>monthOf(p.date)<=month).forEach(p=>{const c=personCalc(p,month);
    const mine=pTxs(p.id).filter(upto),date=latestDate(mine,p.date);
    const extra=extraInMonth(p,month);
    if(recv){if(p.kind!=='pay'&&c.balance>0)row(p.name,p.category,c.balance,date);
     if(p.kind==='pay'&&extra>0)row(p.name,p.category,extra,date);}
-   else{if(p.kind==='pay'&&c.balance>0)row(p.name,p.category,c.balance,date);
-    if(p.kind!=='pay'&&extra>0)row(p.name,p.category,extra,date);}});}
+   else{if(p.kind==='pay'&&c.balance>0)row(p.name,p.category,c.balance,date,{collection:'persons',id:p.id,held:holdActive(p)});
+    if(p.kind!=='pay'&&extra>0)row(p.name,p.category,extra,date,{collection:'persons',id:p.id,held:holdActive(p)});}});}
  return rows.sort((a,b)=>String(b.date).localeCompare(String(a.date))||String(a.name).localeCompare(String(b.name)));}
 function breakdownHtml(kind){const t=totals();
  const meta={totalIncome:['Total Income',t.totalIncome,'recv','+'],totalExpense:['Total Expense',t.totalExpense,'topay','−'],
   toReceive:['To receive',t.toReceive,'torecv','+'],toPay:['To pay',t.toPay,'topay','−']}[kind];
  const rows=breakdownRows(kind);
- return `${backBtn()}<div class="hero"><div class="lbl">${meta[0]} · ${esc(monthLabel())}</div><div class="big ${meta[2]}">${fmt(meta[1])}</div></div>
- ${rows.map(r=>`<div class="card"><div class="row"><b style="font-size:14px">${esc(r.name)}</b><b class="${meta[2]}" style="font-size:14.5px">${meta[3]}${fmt(r.amount)}</b></div><div style="margin-top:6px"><span class="chip">${esc(r.category)}</span> <span class="muted">${esc(fmtDate(r.date))}</span></div></div>`).join('')||'<div class="card empty">No entry.</div>'}`;}
+ return `${backBtn()}<div class="hero"><div class="lbl">${meta[0]} · ${esc(monthLabel())}</div><div class="big ${meta[2]}">${fmt(meta[1])}</div>${kind==='toPay'&&t.toPayHold>0?`<div class="lbl">Hold ${fmt(t.toPayHold)} (${t.toPayHoldCount})</div>`:''}</div>
+ ${rows.map(r=>`<div class="card"><div class="row"><b style="font-size:14px">${esc(r.name)}</b><b class="${meta[2]}" style="font-size:14.5px">${meta[3]}${fmt(r.amount)}</b></div><div style="margin-top:6px"><span class="chip">${esc(r.category)}</span> <span class="muted">${esc(fmtDate(r.date))}</span></div>${r.hold?`<div class="row" style="margin-top:8px"><span><b>Hold</b>${r.hold.held?' <span class="chip part">Hold</span>':''}</span><label class="toggle"><input type="checkbox" data-hold-collection="${esc(r.hold.collection)}" data-hold-id="${esc(r.hold.id)}" ${r.hold.held?'checked':''}><span class="track"></span></label></div>`:''}</div>`).join('')||'<div class="card empty">No entry.</div>'}`;}
+async function toggleHold(collection,id,on){
+ const obj=(collection==='persons'?persons:txs).find(x=>x.id===id);if(!obj)return;
+ const prev={toPayHold:obj.toPayHold,toPayHoldMonth:obj.toPayHoldMonth};
+ obj.toPayHold=!!on;obj.toPayHoldMonth=on?month:'';render();
+ try{await FB.updateDoc(docRef(collection,id),{toPayHold:!!on,toPayHoldMonth:on?month:''});}
+ catch(e){obj.toPayHold=prev.toPayHold;obj.toPayHoldMonth=prev.toPayHoldMonth;render();}}
+function bindBreakdown(){
+ document.querySelectorAll('[data-hold-id]').forEach(cb=>{cb.onchange=()=>toggleHold(cb.dataset.holdCollection,cb.dataset.holdId,cb.checked);});}
 
 const autoEnsuring=new Set(),autoTried=new Map();let autoGateSince=0,autoRetryTimer=null;
 // Normalise a month from any stored shape: 'YYYY-MM', 'YYYY-MM-DD',
@@ -501,7 +530,7 @@ function homeHtml(){const t=totals();
  <div class="card stat" data-breakdown="totalIncome"><div class="lbl">Total Income ›</div><div class="big recv">${fmt(t.totalIncome)}</div></div>
  <div class="card stat" data-breakdown="totalExpense"><div class="lbl">Total Expense ›</div><div class="big topay">${fmt(t.totalExpense)}</div></div>
  <div class="card stat recvcard" data-breakdown="toReceive"><div class="lbl">To receive ›</div><div class="big torecv">${fmt(t.toReceive)}</div></div>
- <div class="card stat paycard" data-breakdown="toPay"><div class="lbl">To pay ›</div><div class="big topay">${fmt(t.toPay)}</div></div></div>
+ <div class="card stat paycard" data-breakdown="toPay"><div class="lbl">To pay ›</div><div class="big topay">${fmt(t.toPay)}</div>${t.toPayHold>0?`<div class="lbl">Hold ${fmt(t.toPayHold)} (${t.toPayHoldCount})</div>`:''}</div></div>
  ${t.extras.length?`<div class="redbox"><h3 style="margin-top:0">Extra</h3>${t.extras.map(({p,extra})=>`<div class="row"><b>${esc(p.name)}</b><b class="topay">${fmt(extra)}</b></div><button class="redb" data-extra="${p.id}" data-extra-amt="${extra}" style="margin-top:8px">Extra Returned</button>`).join('')}</div>`:''}
  <button class="orange" id="addBtn" style="width:100%;border-radius:15.5px;padding:12.5px;margin-top:9.5px">+ Add</button>
  ${partial.length?`<h3>Partial Payment</h3>${partial.map(p=>{const c=personCalc(p,month);return `<div class="card"><div class="row"><b>${esc(p.name)}</b><b class="${c.paid>0?'part':(p.kind==='pay'?'topay':'torecv')}">${fmt(c.balance)}</b></div><div class="grid" style="margin-top:8px"><button class="orange" data-partial="${p.id}">+ Partial Payment</button><button class="green" data-fullpay="${p.id}">Full Payment ✓</button></div></div>`;}).join('')}`:''}
@@ -622,7 +651,7 @@ function bindCats(){bindHeader();
 function catOptions(type,sel){return cats.filter(c=>c.type===type).map(c=>`<option ${c.name===sel?'selected':''}>${esc(c.name)}</option>`).join('');}
 function backBtn(){return `<button class="backbtn" id="back">‹ Back</button>`;}
 function renderScreen(v){const s=screen;
- if(s.kind==='breakdown'){v.innerHTML=breakdownHtml(s.which);}
+ if(s.kind==='breakdown'){v.innerHTML=breakdownHtml(s.which);bindBreakdown();}
  else if(s.kind==='error'){v.innerHTML=`${backBtn()}<div class="err">${esc(s.msg)}</div>`;}
  else if(s.kind==='entry'){v.innerHTML=`${backBtn()}<div class="formcard"><h2>${s.type==='income'?'+ Add Income':'+ Add Expense'}</h2>
   <label>Entry Name</label><input id="fName" placeholder="${s.type==='income'?'Person name / Collection name':'Person name / Expense name'}"><label>Amount (AED)</label><input id="fAmt" type="number" min="0" step="0.01" placeholder="5000">
@@ -692,6 +721,7 @@ function renderScreen(v){const s=screen;
     // Entry already entered: it becomes the payment, never a second total.
     const x=txs.find(t=>t.id===pf.entryId);
     if(x)await FB.updateDoc(docRef('transactions',x.id),{personId:matched.id,kind:'payment',name:matched.name});
+    if(x&&x.toPayHold&&!matched.toPayHold)await FB.updateDoc(docRef('persons',matched.id),{toPayHold:true,toPayHoldMonth:x.toPayHoldMonth||month});
    }else if(matched){
     // Same name already added: Received now is a payment to that customer,
     // not a duplicate customer with a second total.
@@ -713,8 +743,10 @@ function renderScreen(v){const s=screen;
     const diff=amt-personCalc(p).owed;
     if(diff!==0)await FB.addDoc(col('transactions'),{personId:p.id,name,amount:diff,type:effKind==='pay'?'expense':'income',category:data.category,date,kind:'entry',note:'Edit',ts:Date.now()});
    }else{
+    const heldEntry=pf.entryId?txs.find(t=>t.id===pf.entryId):null;
     const data={name,kind:effKind,category:$('fCat').value,date,monthlyAuto:$('fAuto').checked,
-     autoActive:$('fAuto').checked,autoStartMonth:$('fAuto').checked?monthOf(date):'',monthlyAmount:amt,note:$('fNote').value,ts:Date.now()};
+     autoActive:$('fAuto').checked,autoStartMonth:$('fAuto').checked?monthOf(date):'',monthlyAmount:amt,note:$('fNote').value,ts:Date.now(),
+     ...(heldEntry&&heldEntry.toPayHold?{toPayHold:true,toPayHoldMonth:heldEntry.toPayHoldMonth||month}:{})};
     const ref=await FB.addDoc(col('persons'),data);
     if(pf.entryId)await FB.updateDoc(docRef('transactions',pf.entryId),{personId:ref.id,name,amount:amt,category:data.category});
     else await FB.addDoc(col('transactions'),{personId:ref.id,name,amount:amt,type:effKind==='pay'?'expense':'income',category:data.category,date,kind:'entry',note:data.note,ts:Date.now()});
