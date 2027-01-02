@@ -271,22 +271,57 @@ function cashMovements(m){
  return txs.filter(t=>monthOf(t.date)<=m)
   .map(t=>({t,amount:cashDelta(t)})).filter(x=>x.amount!==0);}
 // Debt card: actual remaining To Pay balance in the Kadam category
-// only (he may rename it Dept; Debt is also accepted, any case/spaces).
-// Same month rules as To Pay: carried remaining counts, completed
-// earlier payments do not, partial payments reduce it. Income-side
-// Kadam and extra-received rows never count. Hold does NOT reduce
-// Debt -- it is the actual debt -- but the held part is shown.
+// (he may rename it Dept; Debt is also accepted, any case/spaces),
+// PLUS any expense transaction whose Debt switch on the Transactions
+// list is ON, whatever its category. Same month rules as To Pay:
+// carried remaining counts, completed earlier payments do not,
+// partial payments reduce it. Income-side Kadam and extra-received
+// rows never count. Hold does NOT reduce Debt -- it is the actual
+// debt -- but the held part is shown. The switch is stored on the
+// transaction itself (debt:true/false, old entries default OFF), so
+// it syncs and survives reload; it is NOT inside Edit/Add. A row
+// already in Debt by category shows the switch ON and locked, so
+// turning it off can never hide a Kadam debt; a toggled row that is
+// also Kadam is counted once only.
 const isDebtCategory=c=>['kadam','dept','debt'].includes(String(c||'').trim().toLowerCase());
+const debtFlag=t=>!!t&&(t.debt===true||t.debt==='true'||t.debt===1);
+// Remaining part of each of a pay customer's entries as of a month:
+// payments (minus extra returned) settle the oldest entries first,
+// so one toggled entry carries only its own still-unpaid part and
+// the parts always add up to the customer's To Pay balance.
+function personEntryRemaining(p,m){
+ const mine=pTxs(p.id).filter(t=>monthOf(t.date)<=m);
+ let paid=mine.filter(t=>t.kind==='payment').reduce((sum,t)=>sum+ +t.amount,0)
+  -mine.filter(t=>t.kind==='extraReturn').reduce((sum,t)=>sum+ +t.amount,0);
+ const out=new Map();
+ mine.filter(t=>t.kind==='entry')
+  .sort((a,b)=>String(a.date).localeCompare(String(b.date))||((a.ts||0)-(b.ts||0)))
+  .forEach(t=>{const amt=Math.max(+t.amount||0,0),settled=Math.min(Math.max(paid,0),amt);
+   paid-=settled;out.set(t.id,amt-settled);});
+ return out;}
 function debtRows(m){m=m||month;const rows=[];
  const latestDate=(list,fallback)=>list.map(t=>t.date).filter(Boolean).sort().pop()||fallback||'';
- txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type==='expense'&&monthOf(t.date)<=m&&isDebtCategory(t.category))
+ txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type==='expense'&&monthOf(t.date)<=m&&(isDebtCategory(t.category)||debtFlag(t)))
   .forEach(t=>{const amt=plainOpenInMonth(t,m);
    if(amt>0)rows.push({name:t.name||'',category:t.category,amount:amt,date:t.date||'',hold:{collection:'transactions',id:t.id,held:holdActive(t,m)},ts:t.ts||0,carry:false});});
- persons.filter(p=>p.kind==='pay'&&monthOf(p.date)<=m&&isDebtCategory(p.category)).forEach(p=>{
+ persons.filter(p=>p.kind==='pay'&&monthOf(p.date)<=m).forEach(p=>{
   const c=personCalc(p,m);
-  if(c.balance>0)rows.push({name:p.name||'',category:p.category,amount:c.balance,
-   date:latestDate(pTxs(p.id).filter(t=>monthOf(t.date)<=m),p.date),
-   hold:{collection:'persons',id:p.id,held:holdActive(p,m)},ts:0,carry:false});});
+  if(isDebtCategory(p.category)){
+   // Whole balance already in Debt by category; toggled entries of
+   // this customer add nothing more (no double count).
+   if(c.balance>0)rows.push({name:p.name||'',category:p.category,amount:c.balance,
+    date:latestDate(pTxs(p.id).filter(t=>monthOf(t.date)<=m),p.date),
+    hold:{collection:'persons',id:p.id,held:holdActive(p,m)},ts:0,carry:false});
+   return;}
+  // Other categories: only the entries switched ON (or in the Kadam
+  // category themselves), each at its own remaining part, shown as
+  // one row for the customer like the To Pay breakdown.
+  const rem=personEntryRemaining(p,m);
+  const picked=pTxs(p.id).filter(t=>t.kind==='entry'&&t.type==='expense'&&monthOf(t.date)<=m&&(debtFlag(t)||isDebtCategory(t.category)));
+  const amt=picked.reduce((sum,t)=>sum+(rem.get(t.id)||0),0);
+  if(amt>0)rows.push({name:p.name||'',category:p.category||(picked[0]&&picked[0].category)||'',amount:amt,
+   date:latestDate(picked,p.date),
+   hold:{collection:'persons',id:p.id,held:holdActive(p,m)},ts:Math.max(0,...picked.map(t=>t.ts||0)),carry:false});});
  return rows.sort((a,b)=>String(b.date).localeCompare(String(a.date))||((b.ts||0)-(a.ts||0))||String(a.name).localeCompare(String(b.name)));}
 function totals(m){m=m||month;const upto=t=>monthOf(t.date)<=m;
  const plain=type=>txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===type&&upto(t));
@@ -852,13 +887,22 @@ function txHtml(){const vis=visibleTxs();
  <div>${['all',...present].map(c=>`<button class="chipbtn ${txCat===c?'green':'ghost'}" data-c="${esc(c)}">${esc(c==='all'?'All Categories':c)}</button>`).join('')}</div>
  <div class="cattotals"><h3>Category Totals</h3><div class="listcard">${catTotals.map(c=>`<div class="listrow cattotalrow"><b>${esc(c.category)}</b><b class="${c.type==='income'?'recv':'topay'}">${c.type==='income'?'+':'−'}${fmt(c.total)}</b></div>`).join('')||'<div class="empty">No category total.</div>'}</div></div>
  ${list.map(t=>{const out=t.kind==='extraReturn'?(t.type==='income'):t.type==='expense';
-  return `<div class="card"><div class="row"><b style="font-size:14px">${esc(t.name||'')}</b><b class="${out?'topay':'torecv'}" style="font-size:14.5px">${out?'−':'+'}${fmt(t.amount)}</b></div><div style="margin:6px 0">${t.category?`<span class="chip">${esc(t.category)}</span>`:''} <span class="muted">${esc(fmtDate(t.date))}</span></div><div class="row"><button class="editbtn" data-edittx="${t.id}">Edit ✏️</button><button class="delbtn" data-deltx2="${t.id}" style="padding:9.5px 16.5px">🗑</button></div></div>`;}).join('')||'<div class="card empty">No transaction yet.</div>'}`;}
+  const p=t.personId?persons.find(x=>x.id===t.personId):null;
+  const debtAuto=t.kind==='entry'&&t.type==='expense'&&(isDebtCategory(t.category)||(p&&p.kind==='pay'&&isDebtCategory(p.category)));
+  const debtRow=t.kind==='entry'&&t.type==='expense'?`<div class="row" style="margin-top:8px"><span><b>Debt</b></span><label class="toggle"><input type="checkbox" data-debt="${t.id}" ${debtAuto||debtFlag(t)?'checked':''} ${debtAuto?'disabled':''}><span class="track"></span></label></div>`:'';
+  return `<div class="card"><div class="row"><b style="font-size:14px">${esc(t.name||'')}</b><b class="${out?'topay':'torecv'}" style="font-size:14.5px">${out?'−':'+'}${fmt(t.amount)}</b></div><div style="margin:6px 0">${t.category?`<span class="chip">${esc(t.category)}</span>`:''} <span class="muted">${esc(fmtDate(t.date))}</span></div><div class="row"><button class="editbtn" data-edittx="${t.id}">Edit ✏️</button><button class="delbtn" data-deltx2="${t.id}" style="padding:9.5px 16.5px">🗑</button></div>${debtRow}</div>`;}).join('')||'<div class="card empty">No transaction yet.</div>'}`;}
 function bindTx(){bindHeader();
  $('tallyBtn').onclick=()=>{tallyMonth=month;openScreen({kind:'tally'});};
  document.querySelectorAll('[data-f]').forEach(b=>b.onclick=()=>{txFilter=b.dataset.f;render();});
  document.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>{txCat=b.dataset.c;render();});
  document.querySelectorAll('[data-edittx]').forEach(b=>b.onclick=()=>openScreen({kind:'edittx',id:b.dataset.edittx}));
+ document.querySelectorAll('[data-debt]').forEach(cb=>{cb.onchange=()=>toggleDebt(cb.dataset.debt,cb.checked);});
  document.querySelectorAll('[data-deltx2]').forEach(b=>b.onclick=()=>once(async()=>{const x=txs.find(t=>t.id===b.dataset.deltx2);if(x)await deleteTx(x);}));}
+async function toggleDebt(id,on){
+ const t=txs.find(x=>x.id===id);if(!t)return;
+ const prev=t.debt;t.debt=!!on;render();
+ try{await FB.updateDoc(docRef('transactions',id),{debt:!!on});}
+ catch(e){t.debt=prev;render();}}
 function catHtml(){const sec=type=>`<div class="sechead"><h3>${type==='income'?'Income':'Expense'} Categories</h3><button class="green" data-addcat="${type}">+ Add Category</button></div><div class="listcard">${cats.filter(c=>c.type===type).map(c=>`<div class="listrow"><span style="font-size:14px">${esc(c.name)}</span><button class="delbtn" data-delcat="${c.id}">Delete 🗑</button></div>`).join('')||'<div class="empty">No category.</div>'}</div>`;
  return `${header()}${sec('income')}${sec('expense')}<div style="text-align:center;margin-top:20px"><button class="ghost" id="signOut">Sign Out</button></div>`;}
 function bindCats(){bindHeader();
