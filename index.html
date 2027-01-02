@@ -114,6 +114,26 @@ let tab='home',month=monthOf(today()),tallyMonth=null,screen=null,navStack=[],gu
 async function once(fn){if(busy)return;busy=true;try{await fn();}finally{busy=false;}}
 const curMonth=()=>monthOf(today());
 const addMonths=(m,n)=>{const a=m.split('-').map(Number);const d=new Date(a[0],a[1]-1+n,1);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0');};
+// Future Monthly Auto entries stay in Firestore, untouched, but are
+// hidden everywhere -- Transactions (and its count), Profile,
+// Customers, Dashboard, breakdowns, Tally and every total -- until
+// their month actually arrives (v25). An older version pre-created
+// Feb-May entries; v24's exact-copy de-duplication then exposed all
+// of them at once (Transactions 343 instead of 91). The docs are
+// never deleted here: when February comes, the February entry is
+// simply no longer future, so it appears by itself and
+// ensureMonthlyAuto sees it already exists (no duplicate). Only a
+// genuine Monthly Auto entry dated after the current month counts:
+// note 'Monthly Auto', or an autoKey naming its own date month. A
+// distinct entry that merely carries an autoKey (Card's 19 Dec
+// AED 2,100 entry) is never hidden by this, and current/past auto
+// entries (Card January AED 0) stay visible. Viewing a future
+// month never creates anything: ensureMonthlyAuto only ever
+// targets curMonth() (see its m>target guard).
+const isFutureAuto=t=>{if(!t||t.kind!=='entry')return false;
+ const m=monthOf(t.date);
+ if(!/^\d{4}-\d{2}$/.test(m)||m<=curMonth())return false;
+ return t.note==='Monthly Auto'||(!!t.autoKey&&String(t.autoKey).slice(-7)===m);};
 const matchPerson=(name,kind)=>persons.find(x=>x.kind===kind&&String(x.name||'').trim().toLowerCase()===String(name||'').trim().toLowerCase()&&String(name||'').trim()!=='');
 // Phone/browser back: one step inside the app. Internal stack of previous
 // screens + one history guard entry, re-pushed after each popstate step,
@@ -199,8 +219,9 @@ function subscribe(){unsubs.forEach(u=>u());unsubs=[];autoLoaded={persons:false,
   // was hidden from Profile, Transactions and every total, and
   // the balance vanished. Two docs are duplicates only when every
   // money-bearing field matches; anything distinct stays visible.
-  // A future-dated auto entry is likewise a real entry now: it is
-  // shown and counted in its own month, never hidden.
+  // Future Monthly Auto docs are kept in txs (never deleted) but
+  // hidden by isFutureAuto() from every list and total until
+  // their month arrives (v25).
   .filter(t=>{const exact=[t.personId||'',t.kind||'',t.date||'',+t.amount||0,
     t.type||'',t.category||'',t.name||''].join('\0');
    if(t.autoKey){const k=t.autoKey+'\0'+exact;
@@ -213,7 +234,11 @@ function subscribe(){unsubs.forEach(u=>u());unsubs=[];autoLoaded={persons:false,
 async function seedCats(){if(seeded||cats.length)return;seeded=true;
  try{await FB.addDoc(col('categories'),{name:'Internet Collection',type:'income'});
      await FB.addDoc(col('categories'),{name:'Room Expense',type:'expense'});}catch(e){seeded=false;}}
-const pTxs=id=>txs.filter(t=>t.personId===id);
+// A customer's transactions as they count NOW: future Monthly Auto
+// entries are excluded, so Profile, Customers status, balances and
+// every month total (even viewing a future month) ignore them
+// until their month arrives. Raw txs still holds the docs.
+const pTxs=id=>txs.filter(t=>t.personId===id&&!isFutureAuto(t));
 // Balance as of a month (all-time when asOf is null): owed = entry amounts
 // due, paid = payments minus extra returned, balance = owed - paid.
 // A payment settles an entry already counted; it is never added to owed.
@@ -296,7 +321,7 @@ function cashDelta(t){
  if(t.kind==='extraReturn')return t.type==='income'?-t.amount:+t.amount;
  return 0;}
 function cashMovements(m){
- return txs.filter(t=>monthOf(t.date)<=m)
+ return txs.filter(t=>monthOf(t.date)<=m&&!isFutureAuto(t))
   .map(t=>({t,amount:cashDelta(t)})).filter(x=>x.amount!==0);}
 // Debt card: actual remaining To Pay balance in the Kadam category
 // (he may rename it Dept; Debt is also accepted, any case/spaces),
@@ -329,7 +354,7 @@ function personEntryRemaining(p,m){
  return out;}
 function debtRows(m){m=m||month;const rows=[];
  const latestDate=(list,fallback)=>list.map(t=>t.date).filter(Boolean).sort().pop()||fallback||'';
- txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type==='expense'&&monthOf(t.date)<=m&&(isDebtCategory(t.category)||debtFlag(t)))
+ txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type==='expense'&&monthOf(t.date)<=m&&!isFutureAuto(t)&&(isDebtCategory(t.category)||debtFlag(t)))
   .forEach(t=>{const amt=plainOpenInMonth(t,m);
    if(amt>0)rows.push({name:t.name||'',category:t.category,amount:amt,date:t.date||'',hold:{collection:'transactions',id:t.id,held:holdActive(t,m)},ts:t.ts||0,carry:false});});
  persons.filter(p=>p.kind==='pay'&&monthOf(p.date)<=m).forEach(p=>{
@@ -351,7 +376,7 @@ function debtRows(m){m=m||month;const rows=[];
    date:latestDate(picked,p.date),
    hold:{collection:'persons',id:p.id,held:holdActive(p,m)},ts:Math.max(0,...picked.map(t=>t.ts||0)),carry:false});});
  return rows.sort((a,b)=>String(b.date).localeCompare(String(a.date))||((b.ts||0)-(a.ts||0))||String(a.name).localeCompare(String(b.name)));}
-function totals(m){m=m||month;const upto=t=>monthOf(t.date)<=m;
+function totals(m){m=m||month;const upto=t=>monthOf(t.date)<=m&&!isFutureAuto(t);
  const plain=type=>txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===type&&upto(t));
  const sum=(list,fn)=>list.reduce((s,t)=>s+fn(t),0);
  let totalIncome=sum(plain('income'),t=>plainEnteredInMonth(t,m)),
@@ -387,7 +412,7 @@ function totals(m){m=m||month;const upto=t=>monthOf(t.date)<=m;
 // receive/pay. To receive/pay = balances still open (remaining
 // only) + this month's extra for the other side. Zero Monthly Auto
 // entries are listed at AED 0.
-function breakdownRows(kind,m){m=m||month;const rows=[];const upto=t=>monthOf(t.date)<=m;
+function breakdownRows(kind,m){m=m||month;const rows=[];const upto=t=>monthOf(t.date)<=m&&!isFutureAuto(t);
  const row=(name,category,amount,date,hold,ts,carry)=>rows.push({name:name||'',category:category||'No Category',amount:+amount||0,date:date||'',hold:hold||null,ts:ts||0,carry:!!carry});
  const latestDate=(list,fallback)=>list.map(t=>t.date).filter(Boolean).sort().pop()||fallback||'';
  if(kind==='cash'){
@@ -560,7 +585,7 @@ function cleanupDeletedAuto(){if(!uid||!FB)return;
  // deleted -- for that month only. Exception: a Toggle-ON forced
  // entry for that month is kept even if a stale marker snapshot
  // arrives after the marker was cleared.
- txs.filter(t=>{if(!t.autoKey||!autoDeleted(t.autoKey))return false;
+ txs.filter(t=>{if(!t.autoKey||isFutureAuto(t)||!autoDeleted(t.autoKey))return false; // future auto docs are never deleted
   const p=persons.find(x=>x.id===t.personId);
   // EXACT auto docs only (v24). Cleanup may remove only the very
   // entry the marker was written for: an entry, note 'Monthly
@@ -664,7 +689,7 @@ async function ensureMonthlyAuto(){
  for(const p of persons){
   if(!autoIsOn(p))continue;
   const amt=autoAmount(p); // 0 is valid: AED 0 entry, totals unchanged
-  const mine=txs.filter(t=>t.personId===p.id);
+  const mine=pTxs(p.id); // future auto docs never affect this month's decision
   const priorTx=mine.some(t=>{const m=normMonth(t.date);return m&&m<target;});
   const created=normMonth(p.date)||normMonth(p.createdAt)||normMonth(p.created)||normMonth(p.ts);
   const start=normMonth(p.autoStartMonth)||created;
@@ -995,8 +1020,8 @@ function homeHtml(){const t=totals();
  const partial=persons.filter(p=>{if(monthOf(p.date)>month)return false;
   const c=personCalc(p,month);
   return c.balance>0||(c.balance===0&&zeroAutoPending(p,month));});
- const entries=txs.filter(x=>x.kind==='entry'&&!x.personId&&!x.nextMonthIncomeFrom&&monthOf(x.date)===month&&(x.manualAdd||!matchPerson(x.name,x.type==='expense'?'pay':'receive')));
- const plainPartial=txs.filter(x=>x.nextMonthIncomeFrom&&x.kind==='entry'&&monthOf(x.date)<=month&&plainNet(x)>0);
+ const entries=txs.filter(x=>x.kind==='entry'&&!x.personId&&!x.nextMonthIncomeFrom&&monthOf(x.date)===month&&!isFutureAuto(x)&&(x.manualAdd||!matchPerson(x.name,x.type==='expense'?'pay':'receive')));
+ const plainPartial=txs.filter(x=>x.nextMonthIncomeFrom&&x.kind==='entry'&&monthOf(x.date)<=month&&!isFutureAuto(x)&&plainNet(x)>0);
  return `${header()}
  <div class="card cash" data-breakdown="cash"><div class="lbl">Cash in hand ›</div><div class="big">${fmt(t.cash)}</div></div>
  <div class="card cash" data-breakdown="debt"><div class="lbl">Debt ›</div><div class="big">${fmt(t.debt)}</div>${t.debtHold>0?`<div class="lbl">Hold ${fmt(t.debtHold)} (${t.debtHoldCount})</div>`:''}</div>
@@ -1098,13 +1123,13 @@ function categoryTotals(){const map=new Map();
  // Entry amounts only, selected month: plain + Monthly Auto entries, plus
  // each customer's entered total once in their start month. Payments and
  // extra returns settle an entry already counted (5000/1000 -> 5000).
- txs.filter(t=>t.kind==='entry'&&monthOf(t.date)===month&&(!t.personId||t.autoKey||t.manualAdd))
+ txs.filter(t=>t.kind==='entry'&&monthOf(t.date)===month&&!isFutureAuto(t)&&(!t.personId||t.autoKey||t.manualAdd))
   .forEach(t=>add(t.type,t.category,t.amount));
  persons.filter(p=>monthOf(p.date)===month).forEach(p=>{
   const nonAuto=pTxs(p.id).filter(t=>t.kind==='entry'&&!t.autoKey&&!t.manualAdd).reduce((sum,t)=>sum+ +t.amount,0);
   if(nonAuto>0)add(p.kind==='pay'?'expense':'income',p.category,nonAuto);});
  return [...map.values()].sort((a,b)=>a.type===b.type?a.category.localeCompare(b.category):(a.type==='income'?-1:1));}
-function visibleTxs(){return txs.filter(t=>!(t.kind==='entry'&&t.personId&&!t.autoKey&&!t.manualAdd&&t.note!=='Monthly Auto'));}
+function visibleTxs(){return txs.filter(t=>!isFutureAuto(t)&&!(t.kind==='entry'&&t.personId&&!t.autoKey&&!t.manualAdd&&t.note!=='Monthly Auto'));}
 function txHtml(){const vis=visibleTxs();
  const list=vis.filter(t=>(txFilter==='all'||t.type===txFilter)&&(txCat==='all'||t.category===txCat));
  const present=[...new Set(vis.map(t=>t.category).filter(Boolean))];
@@ -1248,7 +1273,7 @@ function renderScreen(v){const s=screen;
    }
    custSearch='';custCat='all';closeScreen('people');});}
  else if(s.kind==='profile'){const p=persons.find(x=>x.id===s.id);if(!p){closeScreen();return;}
-  const c=personCalc(p);const allList=pTxs(p.id);const list=allList.filter(t=>t.kind!=='entry'||t.autoKey||t.manualAdd);
+  const c=personCalc(p);const allList=txs.filter(t=>t.personId===p.id);const list=pTxs(p.id).filter(t=>t.kind!=='entry'||t.autoKey||t.manualAdd);
   const pct=c.owed>0?Math.min(100,Math.max(0,c.paid/c.owed*100)):0;
   const progCol=(c.full||c.extra>0)?'var(--accent)':(c.paid>0?'var(--orange)':(p.kind==='pay'?'var(--red)':'var(--herotext)'));
   const balLbl=c.extra>0?(p.kind==='pay'?'Extra paid':'Extra received'):(p.kind==='pay'?'Balance to pay':'Balance to receive');
