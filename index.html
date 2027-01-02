@@ -192,11 +192,23 @@ function subscribe(){unsubs.forEach(u=>u());unsubs=[];autoLoaded={persons:false,
   // write ever produced a second copy for the same source expense.
   .sort((a,b)=>((b.id===nmiDocId(b.nextMonthIncomeFrom||'')?1:0)-(a.id===nmiDocId(a.nextMonthIncomeFrom||'')?1:0))
    ||(autoScore(b)-autoScore(a)))
-  .filter(t=>!(t.autoKey&&monthOf(t.date)>curMonth()))
-  .filter(t=>{if(t.autoKey){if(seen.has(t.autoKey))return false;seen.add(t.autoKey);}
-   if(t.nextMonthIncomeFrom){if(seenNmi.has(t.nextMonthIncomeFrom))return false;seenNmi.add(t.nextMonthIncomeFrom);}
+  // De-duplicate EXACT copies only (v24). v23 de-duplicated by
+  // autoKey alone, so a distinct entry that happened to carry the
+  // same autoKey -- different date, amount or kind, e.g. Card's
+  // 19 Dec AED 2,100 entry beside the January AED 0 auto entry --
+  // was hidden from Profile, Transactions and every total, and
+  // the balance vanished. Two docs are duplicates only when every
+  // money-bearing field matches; anything distinct stays visible.
+  // A future-dated auto entry is likewise a real entry now: it is
+  // shown and counted in its own month, never hidden.
+  .filter(t=>{const exact=[t.personId||'',t.kind||'',t.date||'',+t.amount||0,
+    t.type||'',t.category||'',t.name||''].join('\0');
+   if(t.autoKey){const k=t.autoKey+'\0'+exact;
+    if(seen.has(k))return false;seen.add(k);}
+   if(t.nextMonthIncomeFrom){const k=t.nextMonthIncomeFrom+'\0'+exact;
+    if(seenNmi.has(k))return false;seenNmi.add(k);}
    return true;})
-  .sort((a,b)=>String(b.date).localeCompare(String(a.date))||((b.ts||0)-(a.ts||0)));autoLoaded.txs=true;render();cleanupDeletedAuto();ensureMonthlyAuto();ensureNextMonthIncome();},onErr));
+  .sort((a,b)=>String(b.date).localeCompare(String(a.date))||((b.ts||0)-(a.ts||0)));autoLoaded.txs=true;render();cleanupDeletedAuto();ensureMonthlyAuto();ensureNextMonthIncome();ensureCardInitialRepair();},onErr));
  render();}
 async function seedCats(){if(seeded||cats.length)return;seeded=true;
  try{await FB.addDoc(col('categories'),{name:'Internet Collection',type:'income'});
@@ -550,7 +562,19 @@ function cleanupDeletedAuto(){if(!uid||!FB)return;
  // arrives after the marker was cleared.
  txs.filter(t=>{if(!t.autoKey||!autoDeleted(t.autoKey))return false;
   const p=persons.find(x=>x.id===t.personId);
-  if(p&&autoForceMonth(p)===normMonth(t.date))return false;
+  // EXACT auto docs only (v24). Cleanup may remove only the very
+  // entry the marker was written for: an entry, note 'Monthly
+  // Auto', linked to the customer named in its autoKey, dated in
+  // the autoKey month, at the customer's current auto amount.
+  // Anything else carrying that autoKey -- a different date (Card's
+  // 19 Dec AED 2,100 entry), an edited amount, a payment, another
+  // customer -- is a distinct real transaction and is NEVER
+  // deleted here, whatever marker exists.
+  if(!p||t.kind!=='entry'||t.note!=='Monthly Auto')return false;
+  if(String(t.personId)!==String(t.autoKey).slice(0,-8))return false;
+  if(monthOf(t.date)!==String(t.autoKey).slice(-7))return false;
+  if(+t.amount!==autoAmount(p))return false;
+  if(autoForceMonth(p)===normMonth(t.date))return false;
   // Never delete the current month's AED 0 auto entry while its
   // one-time repair is still unconfirmed (v23 stamp not yet set):
   // a stale marker snapshot arriving after the write must not be
@@ -564,24 +588,39 @@ function cleanupDeletedAuto(){if(!uid||!FB)return;
 async function writeAuto(key,data){
  // Deterministic doc id first (idempotent), verified by reading the
  // document back and checking its fields -- a write that landed
- // somewhere the transactions snapshot cannot see, or an orphan doc
- // that could not be overwritten, must not count as success. Then
- // an alternate deterministic id (orphan-proof), then addDoc.
- // Duplicate autoKeys are de-duplicated when transactions load,
- // keeping the visible/correct copy. Failures are recorded on
- // window.__budgetAutoErrors and reported to the caller so the
- // repair stays un-stamped and retries instead of giving up.
+ // somewhere the transactions snapshot cannot see must not count
+ // as success. Then alternate deterministic ids, then addDoc.
+ // NEVER overwrite an existing document (v24): v23 setDoc'd the
+ // deterministic id blindly, so if that id already held a distinct
+ // real entry (Card's 19 Dec AED 2,100 entry under the January
+ // auto id) the January AED 0 write replaced it and the money
+ // vanished with the transaction count unchanged. The doc is read
+ // FIRST: vacant -> write; already this exact auto entry -> done,
+ // untouched; anything else -> occupied, move to the next id /
+ // addDoc and leave the existing entry exactly as it is.
+ // Exact duplicate copies are de-duplicated when transactions
+ // load. Failures are recorded on window.__budgetAutoErrors and
+ // reported to the caller so the repair stays un-stamped and
+ // retries instead of giving up.
  const timed=(pr,ms)=>Promise.race([pr,new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),ms))]);
  const matches=d=>d&&String(d.personId)===String(data.personId)&&d.autoKey===data.autoKey
   &&d.kind==='entry'&&+d.amount===+data.amount&&monthOf(d.date)===monthOf(data.date);
- const tryDoc=async id=>{await timed(FB.setDoc(docRef('transactions',id),data),10000);
-  if(FB.getDoc){const snap=await timed(FB.getDoc(docRef('transactions',id)),10000);
-   const d=snap&&(typeof snap.data==='function'?snap.data():null);
-   if(snap&&typeof snap.exists==='function'&&!snap.exists())throw new Error('auto write not visible');
-   if(d&&!matches(d))throw new Error('auto write mismatch');}
+ const readDoc=async id=>{const snap=await timed(FB.getDoc(docRef('transactions',id)),10000);
+  const exists=!!(snap&&typeof snap.exists==='function'&&snap.exists());
+  return{exists,data:exists&&typeof snap.data==='function'?snap.data():null};};
+ const tryDoc=async id=>{
+  if(!FB.getDoc)throw new Error('auto write cannot verify vacancy');
+  const before=await readDoc(id);
+  if(before.exists){
+   if(matches(before.data))return id; // already there: never rewrite it
+   throw new Error('auto doc id occupied by a distinct entry');}
+  await timed(FB.setDoc(docRef('transactions',id),data),10000);
+  const after=await readDoc(id);
+  if(!after.exists)throw new Error('auto write not visible');
+  if(after.data&&!matches(after.data))throw new Error('auto write mismatch');
   return id;};
  const errors=[];
- for(const id of [autoDocId(key),autoDocId(key)+'_r23']){
+ for(const id of [autoDocId(key),autoDocId(key)+'_r23',autoDocId(key)+'_r24']){
   try{await tryDoc(id);return true;}
   catch(e){errors.push(id+':'+((e&&e.code)||(e&&e.message)||'error'));
    console.warn('Budget Monthly Auto write failed',key,id,e&&e.code);}}
@@ -660,7 +699,8 @@ async function ensureMonthlyAuto(){
    // Only an entry actually linked to THIS customer counts as
    // existing. An orphan doc carrying this autoKey with a wrong
    // personId (invisible in Profile/Transactions) must not block
-   // creation; the deterministic write below overwrites/repairs it.
+   // creation; writeAuto leaves that doc untouched and uses an
+   // alternate id / addDoc for this month's entry instead.
    if(visibleAutoEntry(p,m)){
     // Entry confirmed in a snapshot: only NOW stamp the one-time
     // repair, clear any stale marker, and drop the force shield.
@@ -691,7 +731,91 @@ async function ensureMonthlyAuto(){
     if(!ok){autoTried.set(key,Date.now()-5000);clearTimeout(autoRetryTimer);autoRetryTimer=setTimeout(ensureMonthlyAuto,6000);}
    })().finally(()=>autoEnsuring.delete(key)));}}
  if(jobs.length)await Promise.allSettled(jobs);}
-setInterval(()=>{ensureMonthlyAuto();ensureNextMonthIncome();},30000);
+// Card initial-entry restoration (v24, one-time, exact signature).
+// Live sequence: Card (CREDIT CARD, Monthly Auto ON, AED 0) had a
+// 19 Dec 2026 entry AED 2,100 and a 31 Dec 2026 payment AED 2,000
+// (balance AED 100). v23 created the January AED 0 entry, but the
+// 19 Dec entry then disappeared -- Profile showed only January
+// AED 0 and 31 Dec -AED 2,000, Extra AED 2,000, To Pay AED 0, and
+// the Transactions count stayed 90 instead of rising to 91. One
+// of the v23 paths removed/hid it: blind deterministic-id setDoc
+// overwriting its doc, autoKey-only snapshot de-duplication
+// hiding it, or marker cleanup deleting it. All three are fixed
+// above, so if the doc still exists it is visible again and this
+// repair does nothing. If it was overwritten/deleted, the amount
+// cannot be derived from what remains (a payment alone does not
+// say what was owed), so this restores exactly the verified
+// pre-v23 entry -- and ONLY under the full signature: Card /
+// CREDIT CARD pay customer, January 2027 AED 0 auto entry present,
+// 31 Dec 2026 payment AED 2,000 present, and NO pre-January entry
+// at all. Any other shape is left alone. The restored entry is a
+// plain visible entry (manualAdd, no autoKey), so Profile shows
+// +AED 2,100 (19 Dec), -AED 2,000 (31 Dec), AED 0 (1 Jan),
+// balance AED 100, Partial Payment AED 100, Transactions +1.
+// The stamp is written only after a snapshot confirms the entry,
+// so a failed write retries; once stamped, deleting the restored
+// entry sticks and it is never recreated.
+const cardRepairTried=new Map();let cardRepairEnsuring=false;
+function cardInitialEntry(p){return txs.find(t=>t.personId===p.id&&t.kind==='entry'
+ &&t.date==='2026-12-19'&&+t.amount===2100);}
+async function ensureCardInitialRepair(){
+ if(!uid||!FB||!autoLoaded.persons||!autoLoaded.txs||cardRepairEnsuring)return;
+ const p=persons.find(x=>String(x.name||'').trim().toLowerCase()==='card'
+  &&String(x.category||'').trim().toLowerCase()==='credit card'&&personIsPay(x));
+ if(!p)return;
+ const existing=cardInitialEntry(p);
+ if(existing){
+  // Doc still exists: exact-copy de-duplication above makes it
+  // visible again. If it is present but carries no visibility
+  // flag (Profile/Transactions hide plain customer entries),
+  // restore visibility only; never change its money fields.
+  if(!existing.manualAdd&&!existing.autoKey&&existing.note!=='Monthly Auto'){
+   if(Date.now()-(cardRepairTried.get(p.id)||0)<10000)return;
+   cardRepairTried.set(p.id,Date.now());existing.manualAdd=true;
+   FB.updateDoc(docRef('transactions',existing.id),{manualAdd:true})
+    .catch(e=>console.warn('Budget Card entry visibility restore failed',e&&e.code));
+   return;}
+  if(p.cardInitialRepairV24!=='2026-12-19'){p.cardInitialRepairV24='2026-12-19';
+   FB.updateDoc(docRef('persons',p.id),{cardInitialRepairV24:'2026-12-19'})
+    .catch(e=>console.warn('Budget Card repair stamp failed',e&&e.code));}
+  return;}
+ if(p.cardInitialRepairV24==='2026-12-19')return; // restored once; a later deletion sticks
+ const mine=pTxs(p.id);
+ const janZero=mine.some(t=>t.kind==='entry'&&monthOf(t.date)==='2027-01'
+  &&+t.amount===0&&t.autoKey===p.id+'_2027-01');
+ const decPay=mine.some(t=>t.kind==='payment'&&t.date==='2026-12-31'&&+t.amount===2000);
+ const preJanEntry=mine.some(t=>t.kind==='entry'&&monthOf(t.date)&&monthOf(t.date)<'2027-01');
+ if(!janZero||!decPay||preJanEntry)return;
+ if(Date.now()-(cardRepairTried.get(p.id)||0)<10000)return;
+ cardRepairEnsuring=true;cardRepairTried.set(p.id,Date.now());
+ const data={personId:p.id,name:p.name||'Card',amount:2100,type:'expense',
+  category:p.category||'CREDIT CARD',date:'2026-12-19',kind:'entry',
+  manualAdd:true,note:'',ts:Date.now(),cardInitialRepairV24:true};
+ const id='repair_card_initial_'+autoDocId(p.id).slice(5);
+ try{
+  let done=false;
+  if(FB.getDoc){
+   const snap=await FB.getDoc(docRef('transactions',id));
+   const exists=!!(snap&&typeof snap.exists==='function'&&snap.exists());
+   if(!exists){await FB.setDoc(docRef('transactions',id),data);done=true;}
+   else{const d=typeof snap.data==='function'?snap.data():null;
+    // Occupied by this exact restored entry: leave it; the next
+    // snapshot confirms and stamps. Occupied by anything else:
+    // never overwrite -- fall through to addDoc.
+    if(d&&String(d.personId)===String(p.id)&&d.kind==='entry'
+     &&+d.amount===2100&&d.date==='2026-12-19')done=true;}}
+  if(!done)await FB.addDoc(col('transactions'),data);
+  // No stamp here: cardInitialEntry() in a later snapshot stamps.
+ }catch(e){
+  console.warn('Budget Card initial entry restore failed, will retry',e&&e.code);
+  try{window.__budgetAutoErrors=(window.__budgetAutoErrors||[])
+   .concat({key:'cardInitialRepairV24',errors:[(e&&e.code)||(e&&e.message)||'error'],at:Date.now()});}catch(_){}}
+ finally{cardRepairEnsuring=false;
+  // The confirming snapshot may have fired while this write was
+  // still in flight (re-entrant), before the stamp check could
+  // run. Recheck once now that the guard is clear.
+  setTimeout(()=>ensureCardInitialRepair(),0);}}
+setInterval(()=>{ensureMonthlyAuto();ensureNextMonthIncome();ensureCardInitialRepair();},30000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)ensureMonthlyAuto();});
 window.addEventListener('focus',()=>ensureMonthlyAuto());
 
@@ -858,7 +982,7 @@ function nav(){const items=[['home','Dashboard'],['people','Customers'],['transa
 function header(){return `<div class="monthbar"><button id="prevM">‹</button><h2>${esc(monthLabel())}</h2><button id="nextM">›</button></div>`;}
 function bindHeader(){const b=$('signOut');if(b)b.onclick=()=>FB.signOut(auth);
  const pv=$('prevM'),nx=$('nextM');if(pv)pv.onclick=()=>shiftMonth(-1);if(nx)nx.onclick=()=>shiftMonth(1);}
-function render(){if(!monthPinned&&month!==curMonth())month=curMonth();ensureMonthlyAuto();ensureNextMonthIncome();nav();$('nav').style.display=screen?'none':'flex';const v=$('mainView');if(screen){renderScreen(v);return;}
+function render(){if(!monthPinned&&month!==curMonth())month=curMonth();ensureMonthlyAuto();ensureNextMonthIncome();ensureCardInitialRepair();nav();$('nav').style.display=screen?'none':'flex';const v=$('mainView');if(screen){renderScreen(v);return;}
  const wasSearch=document.activeElement&&document.activeElement.id==='custSearch',caret=wasSearch?document.activeElement.selectionStart:null;
  if(tab==='home'){v.innerHTML=homeHtml();bindHome();}
  else if(tab==='people'){v.innerHTML=peopleHtml();bindPeople();}
