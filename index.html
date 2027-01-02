@@ -172,11 +172,26 @@ function subscribe(){unsubs.forEach(u=>u());unsubs=[];autoLoaded={persons:false,
  unsubs.push(FB.onSnapshot(col('persons'),s=>{persons=s.docs.map(d=>({...d.data(),id:d.id}));autoLoaded.persons=true;render();ensureMonthlyAuto();},onErr));
  unsubs.push(FB.onSnapshot(col('settings'),s=>{autoDone=new Set(s.docs.map(d=>d.id));autoDoneData=new Map(s.docs.map(d=>[d.id,d.data()||{}]));autoLoaded.settings=true;cleanupDeletedAuto();ensureMonthlyAuto();},e=>{console.warn('Budget settings load failed, Monthly Auto continues without deleted markers',e&&e.code);autoLoaded.settings=true;ensureMonthlyAuto();}));
  unsubs.push(FB.onSnapshot(col('transactions'),s=>{const seen=new Set(),seenNmi=new Set();
-  txs=s.docs.map(d=>({...d.data(),id:d.id}))
+  // Normalise stored shapes a snapshot may carry (Timestamp date,
+  // string amount/personId) so a real entry is never filtered or
+  // hidden just because of its stored type.
+  const normTx=t=>{let d=t.date;
+   if(d&&typeof d==='object'){try{d=typeof d.toDate==='function'?d.toDate():new Date((d.seconds??d._seconds)*1000);}catch(e){d='';}
+    d=d instanceof Date&&!isNaN(d)?d.toISOString().slice(0,10):'';}
+   return {...t,date:d==null?'':String(d),amount:t.amount==null?t.amount:+t.amount,
+    personId:t.personId==null?t.personId:String(t.personId)};};
+  // Score an auto doc by how visible/correct it is: linked to the
+  // customer named in its autoKey, an entry, dated in the autoKey
+  // month. De-duplication keeps the best copy, so an orphan or
+  // malformed doc can never hide the real entry.
+  const autoScore=t=>{if(!t.autoKey)return 0;const k=String(t.autoKey);
+   return (t.personId===k.slice(0,-8)?4:0)+(t.kind==='entry'?2:0)
+    +(monthOf(t.date)===k.slice(-7)?2:0)+(t.type==='expense'||t.type==='income'?1:0);};
+  txs=s.docs.map(d=>normTx({...d.data(),id:d.id}))
   // Prefer the deterministic Next Month Income doc if a fallback
   // write ever produced a second copy for the same source expense.
   .sort((a,b)=>((b.id===nmiDocId(b.nextMonthIncomeFrom||'')?1:0)-(a.id===nmiDocId(a.nextMonthIncomeFrom||'')?1:0))
-   ||((b.autoKey&&b.personId===String(b.autoKey).slice(0,-8)?1:0)-(a.autoKey&&a.personId===String(a.autoKey).slice(0,-8)?1:0)))
+   ||(autoScore(b)-autoScore(a)))
   .filter(t=>!(t.autoKey&&monthOf(t.date)>curMonth()))
   .filter(t=>{if(t.autoKey){if(seen.has(t.autoKey))return false;seen.add(t.autoKey);}
    if(t.nextMonthIncomeFrom){if(seenNmi.has(t.nextMonthIncomeFrom))return false;seenNmi.add(t.nextMonthIncomeFrom);}
@@ -451,14 +466,22 @@ function normMonth(v){
 // that mismatch left shown-ON customers with no January entry.
 // Repair is logic-only: such records now count as ON, matching the
 // toggle; the next toggle/edit rewrites clean booleans.
-function autoIsOn(p){return !!(p&&p.monthlyAuto&&p.autoActive!==false);}
+function autoIsOn(p){if(!p)return false;
+ const flag=[p.monthlyAuto,p.autoOn,p.monthlyAutoOn,p.auto].find(v=>v!=null&&v!=='');
+ const on=flag===true||flag===1||['true','on','yes'].includes(String(flag).trim().toLowerCase());
+ return on&&p.autoActive!==false;}
+// Direction from any stored kind shape ('pay','expense','To pay',...).
+function personIsPay(p){return ['pay','expense','topay','to pay','debit','out']
+ .includes(String(p&&p.kind||'').trim().toLowerCase());}
+const AUTO_AMT_FIELDS=['monthlyAmount','autoAmount','monthlyAmt','autoAmt',
+ 'monthlyAutoAmount','autoMonthlyAmount','autoValue'];
 function autoAmount(p){
- const v=[p.monthlyAmount,p.autoAmount,p.monthlyAmt].find(x=>x!=null&&x!=='');
+ const v=AUTO_AMT_FIELDS.map(f=>p[f]).find(x=>x!=null&&x!=='');
  return Math.abs(parseFloat(String(v??'').replace(/[^0-9.\-]/g,''))||0);}
 // An explicitly stored 0 is a real Monthly Auto amount (Room/Home:
 // AED 0 entry every month, amount entered later by editing that
 // entry), not a missing amount to replace with the owed total.
-function hasAutoAmount(p){return [p.monthlyAmount,p.autoAmount,p.monthlyAmt].some(x=>x!=null&&x!=='');}
+function hasAutoAmount(p){return AUTO_AMT_FIELDS.some(f=>p[f]!=null&&p[f]!=='');}
 // A current-month AED 0 Monthly Auto entry is still pending: Nishad
 // enters the real amount later by editing it. It must show on the
 // Dashboard Partial Payment list at AED 0 even though its balance is
@@ -466,8 +489,17 @@ function hasAutoAmount(p){return [p.monthlyAmount,p.autoAmount,p.monthlyAmt].som
 // because earlier months were settled. Past months, OFF customers,
 // deleted entries and entries already edited to a real amount are
 // unaffected, so Full Paid history and all totals stay as before.
+// An auto entry only counts as existing when it is actually VISIBLE:
+// linked to this customer, an entry, carrying this month's autoKey
+// and dated in that month. An orphan (wrong personId), a payment
+// reusing the key, or a wrong-date doc must not block creation.
+function visibleAutoEntry(p,m){const key=p.id+'_'+m;
+ // Any amount counts: an AED 0 entry Nishad already edited to the
+ // real amount is still this month's entry, never overwritten.
+ return txs.find(t=>t.personId===p.id&&t.kind==='entry'&&t.autoKey===key
+  &&monthOf(t.date)===m);}
 function zeroAutoPending(p,asOf){const m=asOf||curMonth();
- return m===curMonth()&&autoIsOn(p)&&autoAmount(p)===0&&txs.some(t=>t.personId===p.id&&t.kind==='entry'&&t.autoKey===p.id+'_'+m&&+t.amount===0&&monthOf(t.date)===m);}
+ const e=visibleAutoEntry(p,m);return m===curMonth()&&autoIsOn(p)&&autoAmount(p)===0&&!!e&&+e.amount===0;}
 // Deterministic ids must be a single Firestore path segment. A person
 // id containing '/' would turn 'auto_<id>_<month>' into a nested path:
 // setDoc would "succeed" in a subcollection the app never reads, so the
@@ -518,22 +550,46 @@ function cleanupDeletedAuto(){if(!uid||!FB)return;
  // arrives after the marker was cleared.
  txs.filter(t=>{if(!t.autoKey||!autoDeleted(t.autoKey))return false;
   const p=persons.find(x=>x.id===t.personId);
-  return !(p&&autoForceMonth(p)===normMonth(t.date));})
+  if(p&&autoForceMonth(p)===normMonth(t.date))return false;
+  // Never delete the current month's AED 0 auto entry while its
+  // one-time repair is still unconfirmed (v23 stamp not yet set):
+  // a stale marker snapshot arriving after the write must not be
+  // able to remove Card's January entry. Once the entry has been
+  // confirmed in a snapshot the stamp is set and a genuine later
+  // deletion sticks through the normal marker path.
+  if(p&&normMonth(t.date)===curMonth()&&+t.amount===0&&autoIsOn(p)
+   &&autoAmount(p)===0&&p.autoZeroRepairV23!==curMonth())return false;
+  return true;})
  .forEach(t=>{FB.deleteDoc(docRef('transactions',t.id)).catch(e=>console.warn('Budget deleted-auto cleanup failed',e&&e.code));});}
 async function writeAuto(key,data){
- // Deterministic doc id first (idempotent). A hanging write must not
- // block the other customers, so time out and fall back to addDoc;
- // duplicate autoKeys are de-duplicated when transactions load.
+ // Deterministic doc id first (idempotent), verified by reading the
+ // document back and checking its fields -- a write that landed
+ // somewhere the transactions snapshot cannot see, or an orphan doc
+ // that could not be overwritten, must not count as success. Then
+ // an alternate deterministic id (orphan-proof), then addDoc.
+ // Duplicate autoKeys are de-duplicated when transactions load,
+ // keeping the visible/correct copy. Failures are recorded on
+ // window.__budgetAutoErrors and reported to the caller so the
+ // repair stays un-stamped and retries instead of giving up.
  const timed=(pr,ms)=>Promise.race([pr,new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),ms))]);
- try{await timed(FB.setDoc(docRef('transactions',autoDocId(key)),data),10000);
-  // Read back: a write that landed somewhere the transactions snapshot
-  // cannot see must not count as success.
-  if(FB.getDoc){const snap=await timed(FB.getDoc(docRef('transactions',autoDocId(key))),10000);
-   if(snap&&typeof snap.exists==='function'&&!snap.exists())throw new Error('auto write not visible');}
-  return true;}
- catch(e){console.warn('Budget Monthly Auto write failed, retrying via addDoc',key,e&&e.code);
-  try{await timed(FB.addDoc(col('transactions'),data),10000);return true;}
-  catch(e2){console.warn('Budget Monthly Auto write failed again, will retry',key,e2&&e2.code);return false;}}}
+ const matches=d=>d&&String(d.personId)===String(data.personId)&&d.autoKey===data.autoKey
+  &&d.kind==='entry'&&+d.amount===+data.amount&&monthOf(d.date)===monthOf(data.date);
+ const tryDoc=async id=>{await timed(FB.setDoc(docRef('transactions',id),data),10000);
+  if(FB.getDoc){const snap=await timed(FB.getDoc(docRef('transactions',id)),10000);
+   const d=snap&&(typeof snap.data==='function'?snap.data():null);
+   if(snap&&typeof snap.exists==='function'&&!snap.exists())throw new Error('auto write not visible');
+   if(d&&!matches(d))throw new Error('auto write mismatch');}
+  return id;};
+ const errors=[];
+ for(const id of [autoDocId(key),autoDocId(key)+'_r23']){
+  try{await tryDoc(id);return true;}
+  catch(e){errors.push(id+':'+((e&&e.code)||(e&&e.message)||'error'));
+   console.warn('Budget Monthly Auto write failed',key,id,e&&e.code);}}
+ try{await timed(FB.addDoc(col('transactions'),data),10000);return true;}
+ catch(e){errors.push('addDoc:'+((e&&e.code)||(e&&e.message)||'error'));
+  console.warn('Budget Monthly Auto write failed again, will retry',key,e&&e.code);}
+ try{window.__budgetAutoErrors=(window.__budgetAutoErrors||[]).concat({key,errors,at:Date.now()});}catch(e){}
+ return false;}
 async function ensureMonthlyAuto(){
  // Every Monthly Auto ON customer (amount 0 included) gets exactly one
  // entry for the CURRENT month -- even with zero previous entries and
@@ -545,12 +601,18 @@ async function ensureMonthlyAuto(){
  // 24). Never a future month. Deleted-auto markers are honoured,
  // except a Toggle-ON forced current month (autoForceMonth), which
  // also overrides the genuinely-new skip for the current month only.
- // v22 one-time repair: an AED 0 Auto ON customer (either direction,
- // e.g. Card CREDIT CARD expense, balance AED 100) who has no visible
- // January 2027 entry gets it once even if a stale January deleted
- // marker or an orphan autoKey doc (wrong personId) was blocking it.
- // The repair stamps autoZeroRepairV22 on the person, so deleting
- // that January entry afterwards sticks and February is normal.
+ // v23 one-time repair (v22 still left Card's January AED 0 entry
+ // missing live): an AED 0 Auto ON customer (either direction, e.g.
+ // Card CREDIT CARD expense, balance AED 100) with no VISIBLE
+ // January 2027 entry gets it, overriding a stale January deleted
+ // marker, an orphan/malformed autoKey doc, a genuinely-new or
+ // duplicate-person shape, and any v22 stamp (v22 stamped BEFORE
+ // the write landed, so a failed write or a stale-marker cleanup
+ // could remove/block the entry with no retry ever). The v23 stamp
+ // is written ONLY after the entry is confirmed in a transactions
+ // snapshot; until then every run retries and cleanup cannot
+ // delete it. After confirmation, deleting it sticks (fresh marker
+ // + stamp) and February is normal.
  if(!uid||!FB||!autoLoaded.persons)return;
  if(!autoLoaded.txs||!autoLoaded.settings){
   if(!autoGateSince)autoGateSince=Date.now();
@@ -580,13 +642,13 @@ async function ensureMonthlyAuto(){
   // not before this month, and no evidence of existing before it.
   const genuinelyNew=created===target&&initialThisMonth&&!priorTx&&!existedBefore&&!(start&&start<target);
   const forced=autoForceMonth(p)===target;
-  const zeroRepair=amt===0&&target==='2027-01'&&p.autoZeroRepairV22!=='2027-01'&&!genuinelyNew;
+  const zeroRepair=amt===0&&target==='2027-01'&&p.autoZeroRepairV23!=='2027-01';
   const months=new Set();
   if(start&&start<target){
    let m=addMonths(start,1);
    if(m<addMonths(target,-23))m=addMonths(target,-23);
    for(;m<=target;m=addMonths(m,1))months.add(m);}
-  if(!genuinelyNew||forced)months.add(target);
+  if(!genuinelyNew||forced||zeroRepair)months.add(target);
   for(const m of months){
    if(m>target)continue;
    const key=p.id+'_'+m,repairThis=zeroRepair&&m===target,forceThis=(forced||repairThis)&&m===target;
@@ -599,29 +661,33 @@ async function ensureMonthlyAuto(){
    // existing. An orphan doc carrying this autoKey with a wrong
    // personId (invisible in Profile/Transactions) must not block
    // creation; the deterministic write below overwrites/repairs it.
-   if(txs.some(t=>t.personId===p.id&&(t.autoKey===key||t.id===autoDocId(key)||t.id==='auto_'+key))){
-    if(repairThis){p.autoZeroRepairV22=target;p.autoForceMonth=target;
-     FB.updateDoc(docRef('persons',p.id),{autoZeroRepairV22:target,autoForceMonth:target}).catch(e=>console.warn('Budget zero-auto repair stamp failed',e&&e.code));
+   if(visibleAutoEntry(p,m)){
+    // Entry confirmed in a snapshot: only NOW stamp the one-time
+    // repair, clear any stale marker, and drop the force shield.
+    if(repairThis){p.autoZeroRepairV23=target;
+     FB.updateDoc(docRef('persons',p.id),{autoZeroRepairV23:target}).catch(e=>console.warn('Budget zero-auto repair stamp failed',e&&e.code));
      clearAutoDeleted(key);}
     if(forceThis)clearAutoForce(p);continue;}
    // Throttle still applies (toggleAuto cleared it, so the forced
    // run is immediate; repeats wait, preventing duplicate writes).
-   if(Date.now()-(autoTried.get(key)||0)<10000)continue;
+   if(Date.now()-(autoTried.get(key)||0)<(repairThis?3000:10000))continue;
    autoEnsuring.add(key);autoTried.set(key,Date.now());
-   const data={personId:p.id,name:p.name||'',amount:amt,type:(p.kind==='pay'||p.kind==='expense')?'expense':'income',category:p.category||'',date:m+'-01',kind:'entry',autoKey:key,note:'Monthly Auto',ts:Date.now()};
+   const data={personId:p.id,name:p.name||'',amount:amt,type:personIsPay(p)?'expense':'income',category:p.category||'',date:m+'-01',kind:'entry',autoKey:key,note:'Monthly Auto',ts:Date.now()};
    jobs.push((async()=>{
     if(repairThis){
-     // Protect the repaired entry from a stale marker snapshot
-     // (cleanupDeletedAuto honours autoForceMonth), clear that
-     // marker, and stamp the one-time repair before writing. If the
-     // write fails, autoForceMonth stays, so retries still override
-     // the marker; once it lands, the force is cleared below and a
-     // later deletion sticks via its fresh marker.
-     p.autoForceMonth=target;p.autoZeroRepairV22=target;
-     try{await FB.updateDoc(docRef('persons',p.id),{autoForceMonth:target,autoZeroRepairV22:target});}catch(e){console.warn('Budget zero-auto repair stamp failed',e&&e.code);}
+     // Shield the repaired entry from a stale marker snapshot
+     // (cleanupDeletedAuto honours autoForceMonth and the pending
+     // zero repair) and clear that marker -- but do NOT stamp the
+     // repair yet. The stamp is written only once the entry is
+     // confirmed in a snapshot (existing-entry branch above), so a
+     // failed write keeps retrying instead of being marked done.
+     p.autoForceMonth=target;
+     try{await FB.updateDoc(docRef('persons',p.id),{autoForceMonth:target});}catch(e){console.warn('Budget zero-auto repair shield failed',e&&e.code);}
      await clearAutoDeleted(key);}
     const ok=await writeAuto(key,data);
-    if(ok&&forceThis)clearAutoForce(p);
+    // Keep the force shield until the snapshot confirms the entry;
+    // clearing it on write-ack let a stale marker snapshot delete
+    // the entry before anyone saw it. Confirmation clears it.
     if(!ok){autoTried.set(key,Date.now()-5000);clearTimeout(autoRetryTimer);autoRetryTimer=setTimeout(ensureMonthlyAuto,6000);}
    })().finally(()=>autoEnsuring.delete(key)));}}
  if(jobs.length)await Promise.allSettled(jobs);}
@@ -740,6 +806,10 @@ async function deleteTx(t){
   const p=persons.find(x=>x.id===t.personId);
   if(p&&autoForceMonth(p)===normMonth(t.date)){p.autoForceMonth='';
    try{await FB.updateDoc(docRef('persons',p.id),{autoForceMonth:''});}catch(e){}}
+  // A deliberate deletion of the AED 0 auto entry ends the one-time
+  // repair for that month, so it is never recreated afterwards.
+  if(p&&+t.amount===0&&normMonth(t.date)==='2027-01'){p.autoZeroRepairV23='2027-01';
+   try{await FB.updateDoc(docRef('persons',p.id),{autoZeroRepairV23:'2027-01'});}catch(e){}}
   autoDone.add(autoDocId(t.autoKey));try{await FB.setDoc(docRef('settings',autoDocId(t.autoKey)),{done:true,autoKey:t.autoKey});}catch(e){}}
  await FB.deleteDoc(docRef('transactions',t.id));
  if(nmiIsSource(t)){const linked=nmiLinkedFor(t.id);
@@ -910,7 +980,7 @@ function categoryTotals(){const map=new Map();
   const nonAuto=pTxs(p.id).filter(t=>t.kind==='entry'&&!t.autoKey&&!t.manualAdd).reduce((sum,t)=>sum+ +t.amount,0);
   if(nonAuto>0)add(p.kind==='pay'?'expense':'income',p.category,nonAuto);});
  return [...map.values()].sort((a,b)=>a.type===b.type?a.category.localeCompare(b.category):(a.type==='income'?-1:1));}
-function visibleTxs(){return txs.filter(t=>!(t.kind==='entry'&&t.personId&&!t.autoKey&&!t.manualAdd));}
+function visibleTxs(){return txs.filter(t=>!(t.kind==='entry'&&t.personId&&!t.autoKey&&!t.manualAdd&&t.note!=='Monthly Auto'));}
 function txHtml(){const vis=visibleTxs();
  const list=vis.filter(t=>(txFilter==='all'||t.type===txFilter)&&(txCat==='all'||t.category===txCat));
  const present=[...new Set(vis.map(t=>t.category).filter(Boolean))];
