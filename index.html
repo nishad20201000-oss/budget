@@ -270,6 +270,24 @@ function cashDelta(t){
 function cashMovements(m){
  return txs.filter(t=>monthOf(t.date)<=m)
   .map(t=>({t,amount:cashDelta(t)})).filter(x=>x.amount!==0);}
+// Debt card: actual remaining To Pay balance in the Kadam category
+// only (he may rename it Dept; Debt is also accepted, any case/spaces).
+// Same month rules as To Pay: carried remaining counts, completed
+// earlier payments do not, partial payments reduce it. Income-side
+// Kadam and extra-received rows never count. Hold does NOT reduce
+// Debt -- it is the actual debt -- but the held part is shown.
+const isDebtCategory=c=>['kadam','dept','debt'].includes(String(c||'').trim().toLowerCase());
+function debtRows(m){m=m||month;const rows=[];
+ const latestDate=(list,fallback)=>list.map(t=>t.date).filter(Boolean).sort().pop()||fallback||'';
+ txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type==='expense'&&monthOf(t.date)<=m&&isDebtCategory(t.category))
+  .forEach(t=>{const amt=plainOpenInMonth(t,m);
+   if(amt>0)rows.push({name:t.name||'',category:t.category,amount:amt,date:t.date||'',hold:{collection:'transactions',id:t.id,held:holdActive(t,m)},ts:t.ts||0,carry:false});});
+ persons.filter(p=>p.kind==='pay'&&monthOf(p.date)<=m&&isDebtCategory(p.category)).forEach(p=>{
+  const c=personCalc(p,m);
+  if(c.balance>0)rows.push({name:p.name||'',category:p.category,amount:c.balance,
+   date:latestDate(pTxs(p.id).filter(t=>monthOf(t.date)<=m),p.date),
+   hold:{collection:'persons',id:p.id,held:holdActive(p,m)},ts:0,carry:false});});
+ return rows.sort((a,b)=>String(b.date).localeCompare(String(a.date))||((b.ts||0)-(a.ts||0))||String(a.name).localeCompare(String(b.name)));}
 function totals(m){m=m||month;const upto=t=>monthOf(t.date)<=m;
  const plain=type=>txs.filter(t=>t.kind==='entry'&&!t.personId&&t.type===type&&upto(t));
  const sum=(list,fn)=>list.reduce((s,t)=>s+fn(t),0);
@@ -291,7 +309,10 @@ function totals(m){m=m||month;const upto=t=>monthOf(t.date)<=m;
   if(extra>0)extras.push({p,extra});});
  // Cash = all actual cash up to this month end (see cashMovements).
  const cash=cashMovements(m).reduce((sum,x)=>sum+x.amount,0);
- return{totalIncome,totalExpense,cash,toReceive,toPay:Math.max(0,toPay-toPayHold),toPayGross:toPay,toPayHold,toPayHoldCount,extras};}
+ const dRows=debtRows(m),debt=dRows.reduce((sum,r)=>sum+r.amount,0),
+  debtHold=dRows.filter(r=>r.hold&&r.hold.held).reduce((sum,r)=>sum+r.amount,0),
+  debtHoldCount=dRows.filter(r=>r.hold&&r.hold.held).length;
+ return{totalIncome,totalExpense,cash,debt,debtHold,debtHoldCount,toReceive,toPay:Math.max(0,toPay-toPayHold),toPayGross:toPay,toPayHold,toPayHoldCount,extras};}
 // Breakdown behind each Dashboard total, for the month being viewed.
 // Rows are built with exactly the same month-scoped rules totals()
 // uses, so the listed amounts always add up to the Dashboard figure:
@@ -330,6 +351,7 @@ function breakdownRows(kind,m){m=m||month;const rows=[];const upto=t=>monthOf(t.
      if(amt>0||+t.amount===0)row(t.name||p.name,t.category||p.category,amt,t.date);});
    const extra=extraInMonth(p,m);
    if(extra>0)row(p.name,p.category,extra,latestDate(mine.filter(t=>t.kind==='payment'&&monthOf(t.date)===m),p.date));});}
+ else if(kind==='debt'){return debtRows(m);}
  else{const recv=kind==='toReceive';
   txs.filter(t=>t.kind==='entry'&&!t.personId&&upto(t)).forEach(t=>{
    const own=t.type===(recv?'income':'expense');
@@ -346,9 +368,9 @@ function breakdownRows(kind,m){m=m||month;const rows=[];const upto=t=>monthOf(t.
 function breakdownHtml(kind){const t=totals();
  const meta={cash:['Cash in hand',t.cash,t.cash<0?'topay':'recv',''],
   totalIncome:['Total Income',t.totalIncome,'recv','+'],totalExpense:['Total Expense',t.totalExpense,'topay','−'],
-  toReceive:['To receive',t.toReceive,'torecv','+'],toPay:['To pay',t.toPay,'topay','−']}[kind];
+  toReceive:['To receive',t.toReceive,'torecv','+'],toPay:['To pay',t.toPay,'topay','−'],debt:['Debt',t.debt,'topay','−']}[kind];
  const rows=breakdownRows(kind);
- return `${backBtn()}<div class="hero"><div class="lbl">${meta[0]} · ${esc(monthLabel())}</div><div class="big ${meta[2]}">${fmt(meta[1])}</div>${kind==='toPay'&&t.toPayHold>0?`<div class="lbl">Hold ${fmt(t.toPayHold)} (${t.toPayHoldCount})</div>`:''}</div>
+ return `${backBtn()}<div class="hero"><div class="lbl">${meta[0]} · ${esc(monthLabel())}</div><div class="big ${meta[2]}">${fmt(meta[1])}</div>${kind==='toPay'&&t.toPayHold>0?`<div class="lbl">Hold ${fmt(t.toPayHold)} (${t.toPayHoldCount})</div>`:''}${kind==='debt'&&t.debtHold>0?`<div class="lbl">Hold ${fmt(t.debtHold)} (${t.debtHoldCount})</div>`:''}</div>
  ${rows.map(r=>{const sign=kind==='cash'?(r.amount<0?'−':'+'):meta[3];
   const cls=kind==='cash'?(r.amount<0?'topay':'recv'):meta[2];
   const amt=kind==='cash'?Math.abs(r.amount):r.amount;
@@ -714,6 +736,7 @@ function homeHtml(){const t=totals();
  const plainPartial=txs.filter(x=>x.nextMonthIncomeFrom&&x.kind==='entry'&&monthOf(x.date)<=month&&plainNet(x)>0);
  return `${header()}
  <div class="card cash" data-breakdown="cash"><div class="lbl">Cash in hand ›</div><div class="big">${fmt(t.cash)}</div></div>
+ <div class="card cash" data-breakdown="debt"><div class="lbl">Debt ›</div><div class="big">${fmt(t.debt)}</div>${t.debtHold>0?`<div class="lbl">Hold ${fmt(t.debtHold)} (${t.debtHoldCount})</div>`:''}</div>
  <div class="grid">
  <div class="card stat" data-breakdown="totalIncome"><div class="lbl">Total Income ›</div><div class="big recv">${fmt(t.totalIncome)}</div></div>
  <div class="card stat" data-breakdown="totalExpense"><div class="lbl">Total Expense ›</div><div class="big topay">${fmt(t.totalExpense)}</div></div>
